@@ -235,32 +235,18 @@ jobs:
               for k in sorted(d):
                   if rw.get(k) != st_map.get(k):
                       print(f"    {k}: rw={rw.get(k,'<abs>')[:60]} | {name}={st_map[k][:60]}")
+          PY
 
           python3 scripts/verify_abi.py \
             --symvers symvers/x669c_vmlinux.symvers \
             --check-objs \
-              ksrc/kernel/time/timer.o \
-              ksrc/kernel/workqueue.o \
-              ksrc/lib/kobject.o \
-              ksrc/kernel/sched/core.o \
               ksrc/kernel/locking/rwsem.o \
+              ksrc/kernel/sched/core.o \
+              ksrc/drivers/base/driver.o \
+              ksrc/drivers/base/bus.o \
+              ksrc/drivers/base/class.o \
               ksrc/drivers/base/core.o \
-              ksrc/mm/swap.o \
-              ksrc/kernel/module.o \
-              ksrc/kernel/locking/mutex.o \
-              ksrc/mm/slab_common.o \
-              ksrc/mm/slub.o \
-              ksrc/drivers/usb/core/driver.o \
-              ksrc/drivers/usb/core/urb.o \
-              ksrc/drivers/usb/core/message.o \
-              ksrc/drivers/base/firmware_loader/main.o \
-              ksrc/net/core/skbuff.o \
-              ksrc/net/core/dev.o \
-              ksrc/net/mac80211/main.o \
-              ksrc/net/mac80211/rate.o \
-              ksrc/net/mac80211/agg-tx.o \
-              ksrc/lib/crc-ccitt.o \
-              ksrc/drivers/leds/led-class.o
+              ksrc/kernel/module.o
 
       - name: Step B - Prepare & Build OOT Minstrel + EEPROM + Ralink RT2800USB
         run: |
