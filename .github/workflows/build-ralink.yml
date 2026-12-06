@@ -101,10 +101,10 @@ jobs:
           export PATH="$CLANG_BIN:$PATH"
           KMAKE="make -C ksrc -j$(nproc) ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
 
-          # Dump struct sizes/offsets vs mm_defrag_ko.ko (0x170 init, 0x368 exit, 0x3c0 size)
+          # Dump struct sizes/offsets & task_struct clues vs mm_defrag_ko.ko (0x170 init, 0x368 exit, 0x3c0 size, task+2001)
           python3 - <<'PY'
-          import subprocess
           code = r'''#include <linux/module.h>
+          #include <linux/sched.h>
           #include <linux/usb.h>
           #include <linux/skbuff.h>
           #include <linux/netdevice.h>
@@ -113,6 +113,10 @@ jobs:
           unsigned long s_mod = sizeof(struct module);
           unsigned long o_init = offsetof(struct module, init);
           unsigned long o_exit = offsetof(struct module, exit);
+          unsigned long s_tsk = sizeof(struct task_struct);
+          unsigned long o_tsk_flags = offsetof(struct task_struct, flags);
+          unsigned long o_tsk_pid = offsetof(struct task_struct, pid);
+          unsigned long o_tsk_comm = offsetof(struct task_struct, comm);
           unsigned long s_page = sizeof(struct page);
           unsigned long s_dev = sizeof(struct device);
           unsigned long s_skb = sizeof(struct sk_buff);
@@ -124,18 +128,18 @@ jobs:
               f.write(code)
           PY
           $KMAKE KBUILD_EXTMOD="" _abi_sizes.s || true
-          cat ksrc/_abi_sizes.s | grep -A2 -E "s_mod:|o_init:|o_exit:|s_page:|s_dev:|s_skb:|s_ndev:|s_urb:|s_hw:" || true
+          cat ksrc/_abi_sizes.s | grep -A2 -E "s_mod:|o_init:|o_exit:|s_tsk:|o_tsk_|s_page:|s_dev:|s_skb:|s_ndev:|s_urb:|s_hw:" || true
 
-          # Generate .o + .symtypes CRC info on leaf structs AND core wireless/USB APIs
+          # Build core targets WITH explicit .symtypes so we can diff the type dependency graph!
           $KMAKE KBUILD_SYMTYPES=1 \
             kernel/time/timer.o \
             kernel/workqueue.o \
             lib/kobject.o \
-            kernel/sched/core.o \
+            kernel/sched/core.o kernel/sched/core.symtypes \
             kernel/locking/rwsem.o \
-            drivers/base/core.o \
-            mm/swap.o \
-            kernel/module.o \
+            drivers/base/core.o drivers/base/core.symtypes \
+            mm/swap.o mm/swap.symtypes \
+            kernel/module.o kernel/module.symtypes \
             kernel/locking/mutex.o \
             mm/slab_common.o \
             mm/slub.o \
@@ -143,9 +147,9 @@ jobs:
             drivers/usb/core/urb.o \
             drivers/usb/core/message.o \
             drivers/base/firmware_loader/main.o \
-            net/core/skbuff.o \
-            net/core/dev.o \
-            net/mac80211/main.o \
+            net/core/skbuff.o net/core/skbuff.symtypes \
+            net/core/dev.o net/core/dev.symtypes \
+            net/mac80211/main.o net/mac80211/main.symtypes \
             net/mac80211/rate.o \
             net/mac80211/agg-tx.o \
             lib/crc-ccitt.o \
@@ -172,25 +176,54 @@ jobs:
                       if name.startswith("__crc_"):
                           computed[name[6:]] = sv & 0xffffffff
 
-          print("=== LEAF SINGLE-STRUCT CHECK ===")
-          leaves = [
-              ("mod_timer (timer_list)", "mod_timer"),
-              ("queue_work_on (work_struct)", "queue_work_on"),
-              ("kobject_put (kobject)", "kobject_put"),
-              ("up_read (rw_semaphore)", "up_read"),
-              ("wake_up_process (task_struct)", "wake_up_process"),
-              ("put_device (device)", "put_device"),
-              ("__put_page (page)", "__put_page"),
-              ("module_put (module)", "module_put"),
-              ("dev_kfree_skb_any", "__dev_kfree_skb_any"),
-              ("unregister_netdev (net_device)", "unregister_netdev"),
-              ("wiphy_free (wiphy)", "wiphy_free"),
-              ("usb_alloc_urb (urb)", "usb_alloc_urb"),
-          ]
-          for label, sym in leaves:
-              sc, cc = stock.get(sym), computed.get(sym)
-              st_s = "OK" if sc == cc else ("MISSING" if cc is None else "MISMATCH")
-              print(f"  {label:32s} stock={f'0x{sc:08x}' if sc else 'N/A':10s} comp={f'0x{cc:08x}' if cc else 'N/A':10s} [{st_s}]")
+          # Parse symtypes type graph -> find structs referenced ONLY by mismatching symbols!
+          types = {}
+          sym_defs = {}
+          for sf in glob.glob("ksrc/**/*.symtypes", recursive=True):
+              with open(sf, "r", errors="replace") as f:
+                  for line in f:
+                      parts = line.strip().split(None, 1)
+                      if len(parts) < 2: continue
+                      k, v = parts
+                      if "#" in k:
+                          types[k] = v
+                      else:
+                          sym_defs[k] = v
+
+          def deps(node):
+              seen = set()
+              stack = [node]
+              while stack:
+                  cur = stack.pop()
+                  txt = types.get(cur) or sym_defs.get(cur, "")
+                  for m in re.findall(r"\b[stue]#[A-Za-z0-9_]+\b", txt):
+                      if m not in seen:
+                          seen.add(m)
+                          stack.append(m)
+              return seen
+
+          ok_types = set()
+          bad_types_count = {}
+          for sym, crc in computed.items():
+              if sym not in stock or sym not in sym_defs:
+                  continue
+              d = deps(sym)
+              if stock[sym] == crc:
+                  ok_types |= d
+              else:
+                  for t in d:
+                      bad_types_count[t] = bad_types_count.get(t, 0) + 1
+
+          suspects = [(cnt, t) for t, cnt in bad_types_count.items() if t not in ok_types]
+          suspects.sort(reverse=True)
+          print(f"=== TOP SUSPECT LEAF TYPES (never seen in any OK symbol; total ok_types={len(ok_types)}) ===")
+          for cnt, t in suspects[:45]:
+              print(f"  {cnt:4d}x  {t}")
+
+          print("\n=== DIRECT DEPS OF key mismatched symbols ===")
+          for sym in ["__put_page", "put_device", "module_put", "wake_up_process", "skb_put", "alloc_netdev_mqs", "ieee80211_alloc_hw_nm"]:
+              d = [t for t in sorted(deps(sym)) if t not in ok_types]
+              print(f"  {sym} ({len(d)} tainted deps): {d[:20]}")
           PY
 
           python3 scripts/verify_abi.py \
