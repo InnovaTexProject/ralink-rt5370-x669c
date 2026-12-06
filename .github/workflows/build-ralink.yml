@@ -130,72 +130,87 @@ jobs:
           $KMAKE KBUILD_EXTMOD="" _abi_sizes.s || true
           cat ksrc/_abi_sizes.s | grep -A2 -E "s_mod:|o_init:|o_exit:|s_tsk:|o_tsk_|s_page:|s_dev:|s_skb:|s_ndev:|s_urb:|s_hw:" || true
 
-          # Build core targets WITH explicit .symtypes so we can diff the type dependency graph!
+          # Build clean isolated binary-search probe targets with symtypes
           $KMAKE KBUILD_SYMTYPES=1 \
-            kernel/time/timer.o \
-            kernel/workqueue.o \
-            lib/kobject.o \
+            kernel/locking/rwsem.o kernel/locking/rwsem.symtypes \
             kernel/sched/core.o kernel/sched/core.symtypes \
-            kernel/locking/rwsem.o \
-            drivers/base/core.o drivers/base/core.symtypes \
+            kernel/pid.o kernel/pid.symtypes \
+            kernel/cred.o kernel/cred.symtypes \
+            mm/slab_common.o mm/slab_common.symtypes \
             mm/swap.o mm/swap.symtypes \
-            kernel/module.o kernel/module.symtypes \
-            kernel/locking/mutex.o \
-            mm/slab_common.o \
-            mm/slub.o \
-            drivers/usb/core/driver.o \
-            drivers/usb/core/urb.o \
-            drivers/usb/core/message.o \
-            drivers/base/firmware_loader/main.o \
-            net/core/skbuff.o net/core/skbuff.symtypes \
-            net/core/dev.o net/core/dev.symtypes \
-            net/mac80211/main.o net/mac80211/main.symtypes \
-            net/mac80211/rate.o \
-            net/mac80211/agg-tx.o \
-            lib/crc-ccitt.o \
-            drivers/leds/led-class.o
+            kernel/fork.o kernel/fork.symtypes \
+            fs/dcache.o fs/dcache.symtypes \
+            fs/inode.o fs/inode.symtypes \
+            fs/file_table.o fs/file_table.symtypes \
+            drivers/base/core.o drivers/base/core.symtypes \
+            drivers/base/driver.o drivers/base/driver.symtypes \
+            drivers/base/class.o drivers/base/class.symtypes \
+            drivers/base/bus.o drivers/base/bus.symtypes \
+            kernel/module.o kernel/module.symtypes
 
           python3 - <<'PY'
           import glob, re, struct
           from scripts.verify_abi import load_symvers, parse_elf64_sections
 
           stock = load_symvers("symvers/x669c_vmlinux.symvers")
-          # Check per-object matched vs mismatched symbols!
-          targets = [
-              ("kernel/locking/rwsem.o", "kernel/locking/rwsem.symtypes"),
-              ("kernel/sched/core.o", "kernel/sched/core.symtypes"),
-              ("kernel/module.o", "kernel/module.symtypes"),
-              ("drivers/base/core.o", "drivers/base/core.symtypes"),
-              ("mm/swap.o", "mm/swap.symtypes"),
-              ("drivers/base/firmware_loader/main.o", "drivers/base/firmware_loader/main.symtypes"),
-          ]
-          for obj_rel, sym_rel in targets:
-              path = "ksrc/" + obj_rel
-              with open(path, "rb") as f: data = f.read()
+          computed = {}
+          for of in glob.glob("ksrc/**/*.o", recursive=True):
+              with open(of, "rb") as f: data = f.read()
+              if len(data) < 64 or data[:4] != b"\x7fELF": continue
               secs = parse_elf64_sections(data)
-              st, sr = secs[".symtab"], secs[".strtab"]
+              st, sr = secs.get(".symtab"), secs.get(".strtab")
+              if not st or not sr: continue
               stb = data[st["sh_offset"]:st["sh_offset"]+st["sh_size"]]
               srb = data[sr["sh_offset"]:sr["sh_offset"]+sr["sh_size"]]
-              ok, bad = [], []
               for off in range(0, len(stb), 24):
                   sn, _, _, _, sv, _ = struct.unpack_from("<IBBHQQ", stb, off)
                   if sn:
                       name = srb[sn:srb.find(b"\x00", sn)].decode(errors="replace")
                       if name.startswith("__crc_"):
-                          s = name[6:]
-                          c = sv & 0xffffffff
-                          if s in stock:
-                              (ok if stock[s] == c else bad).append(s)
-              print(f"\n[{obj_rel}] OK={len(ok)} {ok} | BAD={len(bad)} {bad[:12]}")
-          PY
+                          computed[name[6:]] = sv & 0xffffffff
 
-          echo "=== Key structs in kernel/locking/rwsem.o vs kernel/sched/core.o vs kernel/module.o ==="
-          $KMAKE KBUILD_SYMTYPES=1 kernel/locking/rwsem.symtypes || true
-          grep -E "^(s#rw_semaphore|s#task_struct|up_read|down_read)\b" ksrc/kernel/locking/rwsem.symtypes | cut -c1-220 || true
-          grep -E "^(s#task_struct|wake_up_process)\b" ksrc/kernel/sched/core.symtypes | cut -c1-220 || true
-          grep -E "^(s#module|module_put)\b" ksrc/kernel/module.symtypes | cut -c1-220 || true
-          grep -E "^(s#device|put_device)\b" ksrc/drivers/base/core.symtypes | cut -c1-220 || true
-          grep -E "^(s#page|__put_page)\b" ksrc/mm/swap.symtypes | cut -c1-220 || true
+          probes = [
+              ("up_read (rwsem)", "up_read"),
+              ("put_pid (pid)", "put_pid"),
+              ("__put_cred (cred)", "__put_cred"),
+              ("kmem_cache_destroy", "kmem_cache_destroy"),
+              ("mmput (mm_struct)", "mmput"),
+              ("dput (dentry)", "dput"),
+              ("iput (inode)", "iput"),
+              ("fput (file)", "fput"),
+              ("driver_unregister", "driver_unregister"),
+              ("class_destroy", "class_destroy"),
+              ("bus_unregister", "bus_unregister"),
+              ("put_device (device)", "put_device"),
+              ("__put_page (page)", "__put_page"),
+              ("module_put (module)", "module_put"),
+              ("wake_up_process (task)", "wake_up_process"),
+          ]
+          print("=== BINARY-SEARCH STRUCT PROBES ===")
+          for label, sym in probes:
+              sc, cc = stock.get(sym), computed.get(sym)
+              status = "OK" if sc == cc else ("MISSING" if cc is None else "MISMATCH")
+              print(f"  {label:28s} stock={f'0x{sc:08x}' if sc else 'N/A':10s} comp={f'0x{cc:08x}' if cc else 'N/A':10s} [{status}]")
+
+          def parse_st(path):
+              d = {}
+              with open(path) as f:
+                  for l in f:
+                      p = l.strip().split(None, 1)
+                      if len(p) == 2: d[p[0]] = p[1]
+              return d
+
+          rw = parse_st("ksrc/kernel/locking/rwsem.symtypes")
+          sc_st = parse_st("ksrc/kernel/sched/core.symtypes")
+          print("\n=== task_struct field-type diff: rwsem vs sched/core ===")
+          print("rwsem s#task_struct == core s#task_struct?", rw.get("s#task_struct") == sc_st.get("s#task_struct"))
+          t_refs = sorted(set(re.findall(r"\b[stue]#[A-Za-z0-9_]+\b", rw.get("s#task_struct", ""))))
+          for t in t_refs:
+              rv = rw.get(t, "<absent>")
+              sv = sc_st.get(t, "<absent>")
+              if rv != sv:
+                  print(f"  DIFF {t}: rwsem={rv[:70]} | core={sv[:70]}")
+          PY
 
           python3 scripts/verify_abi.py \
             --symvers symvers/x669c_vmlinux.symvers \
