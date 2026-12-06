@@ -89,7 +89,6 @@ jobs:
             STRIP=llvm-strip \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
-            LOCALVERSION="-00599-ga938e9a36bef-dirty" \
             modules_prepare
 
           REL="$(cat ksrc/include/config/kernel.release)"
@@ -99,7 +98,7 @@ jobs:
       - name: Step A - Genksyms ABI X-Ray Gate vs stock X669C Module.symvers
         run: |
           export PATH="$CLANG_BIN:$PATH"
-          KMAKE="make -C ksrc -j$(nproc) ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=-00599-ga938e9a36bef-dirty"
+          KMAKE="make -C ksrc -j$(nproc) ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
 
           # Generate .tmp_*.ver CRC headers from the exact exported kernel APIs we use
           $KMAKE \
@@ -141,7 +140,7 @@ jobs:
           # Inject exact stock vmlinux CRCs so modpost stamps stock __versions CRCs cleanly
           cp symvers/x669c_vmlinux.symvers ksrc/Module.symvers
 
-          KMAKE="make -C ksrc -j$(nproc) ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=-00599-ga938e9a36bef-dirty"
+          KMAKE="make -C ksrc -j$(nproc) ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
 
           # 1. Build eeprom_93cx6.ko
           $KMAKE M="$PWD/ksrc/drivers/misc/eeprom" \
