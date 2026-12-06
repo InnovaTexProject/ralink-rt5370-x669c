@@ -160,71 +160,42 @@ jobs:
           from scripts.verify_abi import load_symvers, parse_elf64_sections
 
           stock = load_symvers("symvers/x669c_vmlinux.symvers")
-          computed = {}
-          for of in glob.glob("ksrc/**/*.o", recursive=True):
-              with open(of, "rb") as f: data = f.read()
-              if len(data) < 64 or data[:4] != b"\x7fELF": continue
+          # Check per-object matched vs mismatched symbols!
+          targets = [
+              ("kernel/locking/rwsem.o", "kernel/locking/rwsem.symtypes"),
+              ("kernel/sched/core.o", "kernel/sched/core.symtypes"),
+              ("kernel/module.o", "kernel/module.symtypes"),
+              ("drivers/base/core.o", "drivers/base/core.symtypes"),
+              ("mm/swap.o", "mm/swap.symtypes"),
+              ("drivers/base/firmware_loader/main.o", "drivers/base/firmware_loader/main.symtypes"),
+          ]
+          for obj_rel, sym_rel in targets:
+              path = "ksrc/" + obj_rel
+              with open(path, "rb") as f: data = f.read()
               secs = parse_elf64_sections(data)
-              st, sr = secs.get(".symtab"), secs.get(".strtab")
-              if not st or not sr: continue
+              st, sr = secs[".symtab"], secs[".strtab"]
               stb = data[st["sh_offset"]:st["sh_offset"]+st["sh_size"]]
               srb = data[sr["sh_offset"]:sr["sh_offset"]+sr["sh_size"]]
+              ok, bad = [], []
               for off in range(0, len(stb), 24):
                   sn, _, _, _, sv, _ = struct.unpack_from("<IBBHQQ", stb, off)
                   if sn:
                       name = srb[sn:srb.find(b"\x00", sn)].decode(errors="replace")
                       if name.startswith("__crc_"):
-                          computed[name[6:]] = sv & 0xffffffff
-
-          # Parse symtypes type graph -> find structs referenced ONLY by mismatching symbols!
-          types = {}
-          sym_defs = {}
-          for sf in glob.glob("ksrc/**/*.symtypes", recursive=True):
-              with open(sf, "r", errors="replace") as f:
-                  for line in f:
-                      parts = line.strip().split(None, 1)
-                      if len(parts) < 2: continue
-                      k, v = parts
-                      if "#" in k:
-                          types[k] = v
-                      else:
-                          sym_defs[k] = v
-
-          def deps(node):
-              seen = set()
-              stack = [node]
-              while stack:
-                  cur = stack.pop()
-                  txt = types.get(cur) or sym_defs.get(cur, "")
-                  for m in re.findall(r"\b[stue]#[A-Za-z0-9_]+\b", txt):
-                      if m not in seen:
-                          seen.add(m)
-                          stack.append(m)
-              return seen
-
-          ok_types = set()
-          bad_types_count = {}
-          for sym, crc in computed.items():
-              if sym not in stock or sym not in sym_defs:
-                  continue
-              d = deps(sym)
-              if stock[sym] == crc:
-                  ok_types |= d
-              else:
-                  for t in d:
-                      bad_types_count[t] = bad_types_count.get(t, 0) + 1
-
-          suspects = [(cnt, t) for t, cnt in bad_types_count.items() if t not in ok_types]
-          suspects.sort(reverse=True)
-          print(f"=== TOP SUSPECT LEAF TYPES (never seen in any OK symbol; total ok_types={len(ok_types)}) ===")
-          for cnt, t in suspects[:45]:
-              print(f"  {cnt:4d}x  {t}")
-
-          print("\n=== DIRECT DEPS OF key mismatched symbols ===")
-          for sym in ["__put_page", "put_device", "module_put", "wake_up_process", "skb_put", "alloc_netdev_mqs", "ieee80211_alloc_hw_nm"]:
-              d = [t for t in sorted(deps(sym)) if t not in ok_types]
-              print(f"  {sym} ({len(d)} tainted deps): {d[:20]}")
+                          s = name[6:]
+                          c = sv & 0xffffffff
+                          if s in stock:
+                              (ok if stock[s] == c else bad).append(s)
+              print(f"\n[{obj_rel}] OK={len(ok)} {ok} | BAD={len(bad)} {bad[:12]}")
           PY
+
+          echo "=== Key structs in kernel/locking/rwsem.o vs kernel/sched/core.o vs kernel/module.o ==="
+          $KMAKE KBUILD_SYMTYPES=1 kernel/locking/rwsem.symtypes || true
+          grep -E "^(s#rw_semaphore|s#task_struct|up_read|down_read)\b" ksrc/kernel/locking/rwsem.symtypes | cut -c1-220 || true
+          grep -E "^(s#task_struct|wake_up_process)\b" ksrc/kernel/sched/core.symtypes | cut -c1-220 || true
+          grep -E "^(s#module|module_put)\b" ksrc/kernel/module.symtypes | cut -c1-220 || true
+          grep -E "^(s#device|put_device)\b" ksrc/drivers/base/core.symtypes | cut -c1-220 || true
+          grep -E "^(s#page|__put_page)\b" ksrc/mm/swap.symtypes | cut -c1-220 || true
 
           python3 scripts/verify_abi.py \
             --symvers symvers/x669c_vmlinux.symvers \
