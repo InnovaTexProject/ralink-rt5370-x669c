@@ -4,9 +4,9 @@ Verify ABI and ELF module compatibility against the stock Infinix HOT 30i (X669C
 vmlinux Module.symvers extracted directly from the device's boot kernel Image.
 
 Two modes:
-  1) --check-ver-files <file1.ver> ... [--symvers ...]
-     Parses Kbuild `.tmp_*.ver` files produced by genksyms during `make` and compares
-     computed __crc_<symbol> values against stock `x669c_vmlinux.symvers`.
+  1) --check-objs <obj1.o> ... [--symvers ...]
+     Reads `__crc_<symbol>` SHN_ABS symbols embedded by Kbuild+genksyms into
+     compiled `.o` files and compares CRCs against stock `x669c_vmlinux.symvers`.
 
   2) --verify-kos <ko1> <ko2> ... [--symvers ...] [--expected-vermagic ...]
      Parses every `.ko` ELF binary (`modinfo`, `__versions`, `.symtab` UNDEF symbols)
@@ -75,19 +75,32 @@ def load_symvers(path):
 	return syms
 
 
-def check_ver_files(ver_patterns, stock_syms):
+def check_objs(obj_patterns, stock_syms):
 	computed = {}
 	files = []
-	for p in ver_patterns:
+	for p in obj_patterns:
 		files.extend(glob.glob(p, recursive=True))
-	for vf in sorted(set(files)):
-		with open(vf, "r", errors="replace") as f:
-			for line in f:
-				m = re.match(r"^\s*#define\s+__crc_([A-Za-z0-9_]+)\s+(0x[0-9a-fA-F]+)", line)
-				if m:
-					computed[m.group(1)] = int(m.group(2), 16)
+	for of in sorted(set(files)):
+		with open(of, "rb") as f:
+			data = f.read()
+		if len(data) < 64 or data[:4] != b"\x7fELF":
+			continue
+		secs = parse_elf64_sections(data)
+		symtab = secs.get(".symtab")
+		strtab = secs.get(".strtab")
+		if not symtab or not strtab:
+			continue
+		st_bytes = data[symtab["sh_offset"]:symtab["sh_offset"] + symtab["sh_size"]]
+		str_bytes = data[strtab["sh_offset"]:strtab["sh_offset"] + strtab["sh_size"]]
+		for off in range(0, len(st_bytes), 24):
+			st_name, _info, _other, st_shndx, st_val, _sz = struct.unpack_from("<IBBHQQ", st_bytes, off)
+			if st_name != 0:
+				end = str_bytes.find(b"\x00", st_name)
+				sname = str_bytes[st_name:end].decode("utf-8", errors="replace")
+				if sname.startswith("__crc_"):
+					computed[sname[6:]] = st_val & 0xffffffff
 
-	print(f"[ABI GATE] Parsed {len(files)} .ver files -> {len(computed)} computed CRCs")
+	print(f"[ABI GATE] Parsed {len(files)} .o files -> {len(computed)} computed CRCs")
 	matched = 0
 	mismatches = []
 	missing_from_computed = []
@@ -266,7 +279,7 @@ def verify_kos(ko_paths, stock_syms, expected_vermagic):
 def main():
 	parser = argparse.ArgumentParser()
 	parser.add_argument("--symvers", action="append", required=True, help="Path(s) to Module.symvers")
-	parser.add_argument("--check-ver-files", nargs="*")
+	parser.add_argument("--check-objs", nargs="*")
 	parser.add_argument("--verify-kos", nargs="*")
 	parser.add_argument("--expected-vermagic", default="")
 	args = parser.parse_args()
@@ -277,12 +290,12 @@ def main():
 			stock_syms.update(load_symvers(sp))
 	print(f"[+] Loaded {len(stock_syms)} symbols from {args.symvers}")
 
-	if args.check_ver_files is not None:
-		sys.exit(check_ver_files(args.check_ver_files, stock_syms))
+	if args.check_objs is not None:
+		sys.exit(check_objs(args.check_objs, stock_syms))
 	elif args.verify_kos is not None:
 		sys.exit(verify_kos(args.verify_kos, stock_syms, args.expected_vermagic))
 	else:
-		parser.error("Specify either --check-ver-files or --verify-kos")
+		parser.error("Specify either --check-objs or --verify-kos")
 
 
 if __name__ == "__main__":
