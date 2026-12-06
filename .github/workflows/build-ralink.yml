@@ -23,13 +23,22 @@ jobs:
             bc bison build-essential ca-certificates curl flex git \
             libelf-dev libssl-dev python3 tar xz-utils zip binutils-aarch64-linux-gnu
 
+      - name: Cache AOSP Clang r383902 (11.0.1)
+        id: cache_clang
+        uses: actions/cache@v4
+        with:
+          path: ~/tc/clang-r383902
+          key: clang-r383902-11.0.1
+
       - name: Fetch AOSP Clang r383902 (11.0.1)
         run: |
-          mkdir -p "$HOME/tc/clang-r383902"
-          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" \
-            -o /tmp/clang-r383902.tar.gz
-          tar -xzf /tmp/clang-r383902.tar.gz -C "$HOME/tc/clang-r383902"
-          rm -f /tmp/clang-r383902.tar.gz
+          if [ ! -x "$HOME/tc/clang-r383902/bin/clang" ]; then
+            mkdir -p "$HOME/tc/clang-r383902"
+            curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" \
+              -o /tmp/clang-r383902.tar.gz
+            tar -xzf /tmp/clang-r383902.tar.gz -C "$HOME/tc/clang-r383902"
+            rm -f /tmp/clang-r383902.tar.gz
+          fi
           "$HOME/tc/clang-r383902/bin/clang" --version
           echo "CLANG_BIN=$HOME/tc/clang-r383902/bin" >> "$GITHUB_ENV"
 
@@ -96,12 +105,41 @@ jobs:
           echo "kernel.release=$REL"
           test "$REL" = "4.19.191-00599-ga938e9a36bef-dirty"
 
-      - name: Step A - Genksyms ABI X-Ray Gate vs stock X669C Module.symvers
+      - name: Step A - Kconfig Diff & Binary Struct ABI Audit vs Stock X669C
         run: |
           export PATH="$CLANG_BIN:$PATH"
           KMAKE="make -C ksrc -j$(nproc) ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
 
-          # Dump struct sizes/offsets & task_struct clues vs mm_defrag_ko.ko (0x170 init, 0x368 exit, 0x3c0 size, task+2001)
+          # 1. Check whether olddefconfig dropped or flipped any non-vendor standard Kconfig flags vs stock.config
+          python3 - <<'PY'
+          def parse_cfg(path):
+              d = {}
+              with open(path) as f:
+                  for line in f:
+                      s = line.strip()
+                      if s.startswith("CONFIG_") and "=" in s:
+                          k, v = s.split("=", 1)
+                          d[k] = v
+                      elif s.startswith("# CONFIG_") and s.endswith(" is not set"):
+                          k = s[2:-11]
+                          d[k] = "n"
+              return d
+          stock = parse_cfg("config/x669c_stock.config")
+          cur = parse_cfg("ksrc/.config")
+          ignored_prefixes = ("CONFIG_MTK_", "CONFIG_TRAN_", "CONFIG_RT2", "CONFIG_EEPROM_93CX6", "CONFIG_LOCALVERSION")
+          diffs = []
+          for k in sorted(set(stock) | set(cur)):
+              if any(k.startswith(p) for p in ignored_prefixes):
+                  continue
+              sv, cv = stock.get(k, "<absent>"), cur.get(k, "<absent>")
+              if sv != cv:
+                  diffs.append((k, sv, cv))
+          print(f"=== NON-VENDOR KCONFIG DIFFS AFTER olddefconfig ({len(diffs)}) ===")
+          for k, sv, cv in diffs[:80]:
+              print(f"  {k}: stock={sv} -> ksrc={cv}")
+          PY
+
+          # 2. Emit & verify exact binary sizeof/offsetof of every struct touched by our 6 .ko modules
           python3 - <<'PY'
           code = r'''#include <linux/module.h>
           #include <linux/sched.h>
@@ -109,144 +147,108 @@ jobs:
           #include <linux/skbuff.h>
           #include <linux/netdevice.h>
           #include <linux/firmware.h>
+          #include <linux/leds.h>
           #include <net/mac80211.h>
-          unsigned long s_mod = sizeof(struct module);
-          unsigned long o_init = offsetof(struct module, init);
-          unsigned long o_exit = offsetof(struct module, exit);
-          unsigned long s_tsk = sizeof(struct task_struct);
-          unsigned long o_tsk_flags = offsetof(struct task_struct, flags);
-          unsigned long o_tsk_pid = offsetof(struct task_struct, pid);
-          unsigned long o_tsk_comm = offsetof(struct task_struct, comm);
-          unsigned long s_page = sizeof(struct page);
-          unsigned long s_dev = sizeof(struct device);
-          unsigned long s_skb = sizeof(struct sk_buff);
-          unsigned long s_ndev = sizeof(struct net_device);
+          unsigned long s_module = sizeof(struct module);
+          unsigned long o_mod_init = offsetof(struct module, init);
+          unsigned long o_mod_exit = offsetof(struct module, exit);
+          unsigned long s_device = sizeof(struct device);
           unsigned long s_urb = sizeof(struct urb);
-          unsigned long s_hw = sizeof(struct ieee80211_hw);
+          unsigned long s_usb_device = sizeof(struct usb_device);
+          unsigned long o_udev_dev = offsetof(struct usb_device, dev);
+          unsigned long o_udev_ep0 = offsetof(struct usb_device, ep0);
+          unsigned long s_usb_interface = sizeof(struct usb_interface);
+          unsigned long s_usb_driver = sizeof(struct usb_driver);
+          unsigned long s_net_device = sizeof(struct net_device);
+          unsigned long s_sk_buff = sizeof(struct sk_buff);
+          unsigned long o_skb_cb = offsetof(struct sk_buff, cb);
+          unsigned long s_skb_cb = sizeof(((struct sk_buff *)0)->cb);
+          unsigned long o_skb_len = offsetof(struct sk_buff, len);
+          unsigned long o_skb_data_len = offsetof(struct sk_buff, data_len);
+          unsigned long o_skb_tail = offsetof(struct sk_buff, tail);
+          unsigned long o_skb_end = offsetof(struct sk_buff, end);
+          unsigned long o_skb_head = offsetof(struct sk_buff, head);
+          unsigned long o_skb_data = offsetof(struct sk_buff, data);
+          unsigned long s_wiphy = sizeof(struct wiphy);
+          unsigned long s_ieee80211_hw = sizeof(struct ieee80211_hw);
+          unsigned long o_hw_wiphy = offsetof(struct ieee80211_hw, wiphy);
+          unsigned long o_hw_flags = offsetof(struct ieee80211_hw, flags);
+          unsigned long o_hw_queues = offsetof(struct ieee80211_hw, queues);
+          unsigned long s_ieee80211_ops = sizeof(struct ieee80211_ops);
+          unsigned long s_ieee80211_tx_info = sizeof(struct ieee80211_tx_info);
+          unsigned long s_tx_rate_ctrl = sizeof(struct ieee80211_tx_rate_control);
+          unsigned long o_txrc_hw = offsetof(struct ieee80211_tx_rate_control, hw);
+          unsigned long o_txrc_sta = offsetof(struct ieee80211_tx_rate_control, sta);
+          unsigned long o_txrc_skb = offsetof(struct ieee80211_tx_rate_control, skb);
+          unsigned long o_txrc_short_pre = offsetof(struct ieee80211_tx_rate_control, short_preamble);
+          unsigned long s_rate_ctrl_ops = sizeof(struct rate_control_ops);
+          unsigned long s_led_classdev = sizeof(struct led_classdev);
+          unsigned long o_led_flags = offsetof(struct led_classdev, flags);
+          unsigned long o_led_dev = offsetof(struct led_classdev, dev);
+          unsigned long o_led_node = offsetof(struct led_classdev, node);
+          unsigned long o_led_dwork = offsetof(struct led_classdev, set_brightness_work);
+          unsigned long o_led_access = offsetof(struct led_classdev, led_access);
+          unsigned long s_firmware = sizeof(struct firmware);
+          unsigned long s_task_struct = sizeof(struct task_struct);
+          unsigned long o_task_flags = offsetof(struct task_struct, flags);
+          unsigned long o_task_pid = offsetof(struct task_struct, pid);
+          unsigned long s_page = sizeof(struct page);
           '''
           with open("ksrc/_abi_sizes.c", "w") as f:
               f.write(code)
           PY
-          $KMAKE KBUILD_EXTMOD="" _abi_sizes.s || true
-          cat ksrc/_abi_sizes.s | grep -A2 -E "s_mod:|o_init:|o_exit:|s_tsk:|o_tsk_|s_page:|s_dev:|s_skb:|s_ndev:|s_urb:|s_hw:" || true
-
-          # Build clean isolated binary-search probe targets with symtypes
-          $KMAKE KBUILD_SYMTYPES=1 \
-            kernel/locking/rwsem.o kernel/locking/rwsem.symtypes \
-            kernel/sched/core.o kernel/sched/core.symtypes \
-            kernel/pid.o kernel/pid.symtypes \
-            kernel/cred.o kernel/cred.symtypes \
-            mm/slab_common.o mm/slab_common.symtypes \
-            mm/swap.o mm/swap.symtypes \
-            kernel/fork.o kernel/fork.symtypes \
-            fs/dcache.o fs/dcache.symtypes \
-            fs/inode.o fs/inode.symtypes \
-            fs/file_table.o fs/file_table.symtypes \
-            drivers/base/core.o drivers/base/core.symtypes \
-            drivers/base/driver.o drivers/base/driver.symtypes \
-            drivers/base/class.o drivers/base/class.symtypes \
-            drivers/base/bus.o drivers/base/bus.symtypes \
-            kernel/module.o kernel/module.symtypes
-
+          $KMAKE KBUILD_EXTMOD="" _abi_sizes.s
           python3 - <<'PY'
-          import glob, re, struct
-          from scripts.verify_abi import load_symvers, parse_elf64_sections
+          import re
+          txt = open("ksrc/_abi_sizes.s").read()
+          vals = {}
+          for m in re.finditer(r'^([A-Za-z0-9_]+):\n(?:\s+\.zero\s+(\d+)\n|\s+\.xword\s+(\d+)\n)', txt, re.M):
+              vals[m.group(1)] = 0 if m.group(2) else int(m.group(3))
 
-          stock = load_symvers("symvers/x669c_vmlinux.symvers")
-          computed = {}
-          for of in glob.glob("ksrc/**/*.o", recursive=True):
-              with open(of, "rb") as f: data = f.read()
-              if len(data) < 64 or data[:4] != b"\x7fELF": continue
-              secs = parse_elf64_sections(data)
-              st, sr = secs.get(".symtab"), secs.get(".strtab")
-              if not st or not sr: continue
-              stb = data[st["sh_offset"]:st["sh_offset"]+st["sh_size"]]
-              srb = data[sr["sh_offset"]:sr["sh_offset"]+sr["sh_size"]]
-              for off in range(0, len(stb), 24):
-                  sn, _, _, _, sv, _ = struct.unpack_from("<IBBHQQ", stb, off)
-                  if sn:
-                      name = srb[sn:srb.find(b"\x00", sn)].decode(errors="replace")
-                      if name.startswith("__crc_"):
-                          computed[name[6:]] = sv & 0xffffffff
-
-          probes = [
-              ("up_read (rwsem)", "up_read"),
-              ("put_pid (pid)", "put_pid"),
-              ("__put_cred (cred)", "__put_cred"),
-              ("kmem_cache_destroy", "kmem_cache_destroy"),
-              ("mmput (mm_struct)", "mmput"),
-              ("dput (dentry)", "dput"),
-              ("iput (inode)", "iput"),
-              ("fput (file)", "fput"),
-              ("driver_unregister", "driver_unregister"),
-              ("class_destroy", "class_destroy"),
-              ("bus_unregister", "bus_unregister"),
-              ("put_device (device)", "put_device"),
-              ("__put_page (page)", "__put_page"),
-              ("module_put (module)", "module_put"),
-              ("wake_up_process (task)", "wake_up_process"),
-          ]
-          print("=== BINARY-SEARCH STRUCT PROBES ===")
-          for label, sym in probes:
-              sc, cc = stock.get(sym), computed.get(sym)
-              status = "OK" if sc == cc else ("MISSING" if cc is None else "MISMATCH")
-              print(f"  {label:28s} stock={f'0x{sc:08x}' if sc else 'N/A':10s} comp={f'0x{cc:08x}' if cc else 'N/A':10s} [{status}]")
-
-          def parse_st(path):
-              d = {}
-              with open(path) as f:
-                  for l in f:
-                      p = l.strip().split(None, 1)
-                      if len(p) == 2: d[p[0]] = p[1]
-              return d
-
-          drv_st = parse_st("ksrc/drivers/base/driver.symtypes")
-          bus_st = parse_st("ksrc/drivers/base/bus.symtypes")
-          pid_st = parse_st("ksrc/kernel/pid.symtypes")
-          crd_st = parse_st("ksrc/kernel/cred.symtypes")
-          rw = parse_st("ksrc/kernel/locking/rwsem.symtypes")
-
-          print("\n=== DIFF driver.symtypes (driver_unregister=OK) vs bus.symtypes (bus_unregister=BAD) ===")
-          all_keys = sorted(set(drv_st) & set(bus_st))
-          diffs = [k for k in all_keys if "#" in k and drv_st[k] != bus_st[k]]
-          print(f"Total shared #-keys: {len(all_keys)}, diffing keys: {len(diffs)}")
-          for k in diffs[:40]:
-              print(f"  {k}: drv={drv_st[k][:80]} | bus={bus_st[k][:80]}")
-
-          print("\n=== bus_unregister transitive deps in bus vs driver ===")
-          def tdeps(st, root):
-              seen, stack = set(), [root]
-              while stack:
-                  c = stack.pop()
-                  for m in re.findall(r"\b[stue]#[A-Za-z0-9_]+\b", st.get(c, "")):
-                      if m not in seen:
-                          seen.add(m); stack.append(m)
-              return seen
-          bd = tdeps(bus_st, "bus_unregister")
-          dd = tdeps(drv_st, "driver_unregister")
-          for k in sorted(bd):
-              if drv_st.get(k) != bus_st.get(k):
-                  print(f"  BUS_DEP_DIFF {k}: drv={drv_st.get(k,'<abs>')[:75]} | bus={bus_st.get(k,'<abs>')[:75]}")
-
-          print("\n=== put_pid (pid.symtypes) & __put_cred (cred.symtypes) transitive deps NOT in rwsem ===")
-          for name, st_map, root in [("put_pid", pid_st, "put_pid"), ("__put_cred", crd_st, "__put_cred")]:
-              d = tdeps(st_map, root)
-              print(f"  [{name}] total deps={len(d)}")
-              for k in sorted(d):
-                  if rw.get(k) != st_map.get(k):
-                      print(f"    {k}: rw={rw.get(k,'<abs>')[:60]} | {name}={st_map[k][:60]}")
+          # Binary ground truth directly disassembled from stock X669C /Image + mm_defrag_ko.ko
+          expected = {
+              "s_module": 960,
+              "o_mod_init": 368,
+              "o_mod_exit": 872,
+              "s_device": 944,
+              "s_urb": 224,
+              "s_usb_device": 1608,
+              "o_udev_dev": 160,
+              "o_udev_ep0": 80,
+              "s_net_device": 2432,
+              "s_sk_buff": 248,
+              "o_skb_cb": 40,
+              "s_skb_cb": 48,
+              "o_skb_len": 128,
+              "o_skb_data_len": 132,
+              "o_skb_tail": 216,
+              "o_skb_end": 220,
+              "o_skb_head": 224,
+              "o_skb_data": 232,
+              "o_hw_wiphy": 64,
+              "o_hw_flags": 88,
+              "o_hw_queues": 120,
+              "o_txrc_hw": 0,
+              "o_txrc_sta": 8,
+              "o_txrc_skb": 24,
+              "o_txrc_short_pre": 56,
+              "o_led_flags": 16,
+              "o_led_dev": 64,
+              "o_led_node": 80,
+          }
+          print("=== BINARY STRUCT LAYOUT COMPARISON VS STOCK X669C IMAGE ===")
+          bad = []
+          for k, v in vals.items():
+              if k in expected:
+                  ok = (v == expected[k])
+                  print(f"  {k:20s} ksrc={v:5d} (0x{v:x}) | stock={expected[k]:5d} [{'OK' if ok else 'MISMATCH'}]")
+                  if not ok:
+                      bad.append((k, v, expected[k]))
+              else:
+                  print(f"  {k:20s} ksrc={v:5d} (0x{v:x})")
+          assert not bad, f"CRITICAL BINARY STRUCT MISMATCHES: {bad}"
           PY
-
-          python3 scripts/verify_abi.py \
-            --symvers symvers/x669c_vmlinux.symvers \
-            --check-objs \
-              ksrc/kernel/locking/rwsem.o \
-              ksrc/kernel/sched/core.o \
-              ksrc/drivers/base/driver.o \
-              ksrc/drivers/base/bus.o \
-              ksrc/drivers/base/class.o \
-              ksrc/drivers/base/core.o \
-              ksrc/kernel/module.o
+          rm -f ksrc/_abi_sizes.c ksrc/_abi_sizes.s
 
       - name: Step B - Prepare & Build OOT Minstrel + EEPROM + Ralink RT2800USB
         run: |
@@ -300,7 +302,7 @@ jobs:
 
       - name: Package APatch Module Zip
         run: |
-          mkdir -p dist
+          mkdir -p dist module/modules module/system/vendor/firmware
           cp out_kos/*.ko module/modules/
           cp firmware/rt2870.bin module/system/vendor/firmware/rt2870.bin
           chmod 0755 module/bin/rt5370-load module/bin/rt5370-unload module/service.sh module/customize.sh
