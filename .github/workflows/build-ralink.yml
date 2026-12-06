@@ -206,7 +206,7 @@ jobs:
           import re
           txt = open("ksrc/_abi_sizes.s").read()
           vals = {}
-          for m in re.finditer(r'^([A-Za-z0-9_]+):[^\n]*\n\s+\.(zero|xword)\s+(\d+)', txt, re.M):
+          for m in re.finditer(r'^([A-Za-z0-9_]+):[^\n]*\n(?:\.L[^\n]*\n)?\s+\.(zero|xword)\s+(\d+)', txt, re.M):
               vals[m.group(1)] = 0 if m.group(2) == "zero" else int(m.group(3))
           assert len(vals) >= 35, f"Parsed too few ABI sizes ({len(vals)}):\n{txt[:1500]}"
 
