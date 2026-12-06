@@ -57,6 +57,7 @@ jobs:
           CONFIG_LOCALVERSION="-00599-ga938e9a36bef-dirty"
           # CONFIG_LOCALVERSION_AUTO is not set
           CONFIG_EEPROM_93CX6=m
+          CONFIG_WLAN_VENDOR_RALINK=y
           CONFIG_RT2X00=m
           CONFIG_RT2X00_LIB=m
           CONFIG_RT2X00_LIB_USB=m
@@ -205,8 +206,9 @@ jobs:
           import re
           txt = open("ksrc/_abi_sizes.s").read()
           vals = {}
-          for m in re.finditer(r'^([A-Za-z0-9_]+):\n(?:\s+\.zero\s+(\d+)\n|\s+\.xword\s+(\d+)\n)', txt, re.M):
-              vals[m.group(1)] = 0 if m.group(2) else int(m.group(3))
+          for m in re.finditer(r'^([A-Za-z0-9_]+):[^\n]*\n\s+\.(zero|xword)\s+(\d+)', txt, re.M):
+              vals[m.group(1)] = 0 if m.group(2) == "zero" else int(m.group(3))
+          assert len(vals) >= 35, f"Parsed too few ABI sizes ({len(vals)}):\n{txt[:1500]}"
 
           # Binary ground truth directly disassembled from stock X669C /Image + mm_defrag_ko.ko
           expected = {
@@ -257,6 +259,7 @@ jobs:
       - name: Step B - Prepare & Build OOT Minstrel + EEPROM + Ralink RT2800USB
         run: |
           export PATH="$CLANG_BIN:$PATH"
+          grep -E "^CONFIG_(WLAN_VENDOR_RALINK|RT2X00|RT2800|EEPROM_93CX6)" ksrc/.config || true
           python3 scripts/prepare_rc_minstrel.py --kernel-src ksrc --out-dir out_rc_minstrel
           python3 scripts/patch_rt2x00.py --kernel-src ksrc
 
