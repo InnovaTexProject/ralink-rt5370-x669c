@@ -385,10 +385,15 @@ static int nl80211_get_family_id(int fd) {
     return -1;
 }
 
+#define RT_ROUTE_TABLE "200"
+#define RT_RULE_PRIO   "100"
+#define RT_WLAN0_PRIO  "90"
+
 typedef struct {
     uint32_t iftype;
     uint32_t freq;
     uint32_t txpower_mbm;
+    char ssid[64];
     bool ok;
 } iface_nl_info_t;
 
@@ -425,12 +430,21 @@ static iface_nl_info_t nl80211_get_iface_info(unsigned int ifindex) {
         while (rem >= NLA_HDRLEN_VAL) {
             struct nlattr *na = (struct nlattr *)p;
             if (na->nla_len < NLA_HDRLEN_VAL || na->nla_len > rem) break;
-            if (na->nla_type == NL80211_ATTR_IFTYPE && na->nla_len >= NLA_HDRLEN_VAL + 4)
-                memcpy(&info.iftype, p + NLA_HDRLEN_VAL, 4);
-            else if (na->nla_type == NL80211_ATTR_WIPHY_FREQ && na->nla_len >= NLA_HDRLEN_VAL + 4)
-                memcpy(&info.freq, p + NLA_HDRLEN_VAL, 4);
-            else if (na->nla_type == NL80211_ATTR_WIPHY_TX_POWER_LEVEL && na->nla_len >= NLA_HDRLEN_VAL + 4)
-                memcpy(&info.txpower_mbm, p + NLA_HDRLEN_VAL, 4);
+            int atype = na->nla_type & NLA_TYPE_MASK;
+            int alen = (int)na->nla_len - NLA_HDRLEN_VAL;
+            uint8_t *aval = p + NLA_HDRLEN_VAL;
+            if (atype == NL80211_ATTR_IFTYPE && alen >= 4)
+                memcpy(&info.iftype, aval, 4);
+            else if (atype == NL80211_ATTR_WIPHY_FREQ && alen >= 4)
+                memcpy(&info.freq, aval, 4);
+            else if (atype == NL80211_ATTR_WIPHY_TX_POWER_LEVEL && alen >= 4)
+                memcpy(&info.txpower_mbm, aval, 4);
+            else if (atype == NL80211_ATTR_SSID && alen > 0) {
+                size_t cpy = (size_t)alen < sizeof(info.ssid) - 1 ? (size_t)alen : sizeof(info.ssid) - 1;
+                for (size_t k = 0; k < cpy; k++)
+                    info.ssid[k] = (aval[k] >= 32 && aval[k] < 127) ? (char)aval[k] : '.';
+                info.ssid[cpy] = '\0';
+            }
             int step = (int)NLA_ALIGN_LEN(na->nla_len);
             p += step;
             rem -= step;
@@ -481,9 +495,95 @@ typedef struct {
     int freq;
     int32_t signal_mbm;
     uint16_t cap;
+    uint32_t bss_status;
+    bool has_status;
     bool has_rsn;
     bool has_wpa;
 } bss_entry_t;
+
+static void parse_ies(const uint8_t *ie, int len, bss_entry_t *e);
+
+/* Query cached BSS list via NL80211_CMD_GET_SCAN to find currently associated AP */
+static bool nl80211_get_associated_bss(unsigned int ifindex, bss_entry_t *out) {
+    memset(out, 0, sizeof(*out));
+    int fd = genl_open_sock();
+    if (fd < 0) return false;
+    int fid = nl80211_get_family_id(fd);
+    if (fid < 0) { close(fd); return false; }
+
+    genl_req_t req;
+    genl_init(&req, (uint16_t)fid, NLM_F_REQUEST | NLM_F_DUMP, NL80211_CMD_GET_SCAN, 12);
+    genl_put_u32(&req, NL80211_ATTR_IFINDEX, ifindex);
+
+    struct sockaddr_nl sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nl_family = AF_NETLINK;
+    if (sendto(fd, req.buf, req.nlh->nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return false;
+    }
+
+    static uint8_t rx[65536];
+    bool done = false;
+    bool found = false;
+
+    while (!done) {
+        ssize_t n = recv(fd, rx, sizeof(rx), 0);
+        if (n <= 0) break;
+        for (struct nlmsghdr *h = (struct nlmsghdr *)rx; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
+                done = true;
+                break;
+            }
+            uint8_t *p = (uint8_t *)NLMSG_DATA(h) + GENL_HDRLEN;
+            int rem = (int)h->nlmsg_len - (int)NLMSG_LENGTH(GENL_HDRLEN);
+            while (rem >= NLA_HDRLEN_VAL) {
+                struct nlattr *na = (struct nlattr *)p;
+                if (na->nla_len < NLA_HDRLEN_VAL || na->nla_len > rem) break;
+                if ((na->nla_type & NLA_TYPE_MASK) == NL80211_ATTR_BSS) {
+                    bss_entry_t e;
+                    memset(&e, 0, sizeof(e));
+                    uint8_t *bp = p + NLA_HDRLEN_VAL;
+                    int brem = (int)na->nla_len - NLA_HDRLEN_VAL;
+                    while (brem >= NLA_HDRLEN_VAL) {
+                        struct nlattr *ba = (struct nlattr *)bp;
+                        if (ba->nla_len < NLA_HDRLEN_VAL || ba->nla_len > brem) break;
+                        int bt = ba->nla_type & NLA_TYPE_MASK;
+                        uint8_t *bv = bp + NLA_HDRLEN_VAL;
+                        int bl = (int)ba->nla_len - NLA_HDRLEN_VAL;
+                        if (bt == NL80211_BSS_BSSID && bl >= 6) {
+                            memcpy(e.bssid, bv, 6);
+                        } else if (bt == NL80211_BSS_FREQUENCY && bl >= 4) {
+                            uint32_t f;
+                            memcpy(&f, bv, 4);
+                            e.freq = (int)f;
+                        } else if (bt == NL80211_BSS_SIGNAL_MBM && bl >= 4) {
+                            memcpy(&e.signal_mbm, bv, 4);
+                        } else if (bt == NL80211_BSS_STATUS && bl >= 4) {
+                            memcpy(&e.bss_status, bv, 4);
+                            e.has_status = true;
+                        } else if (bt == NL80211_BSS_INFORMATION_ELEMENTS && bl > 0) {
+                            parse_ies(bv, bl, &e);
+                        }
+                        int bstep = (int)NLA_ALIGN_LEN(ba->nla_len);
+                        bp += bstep;
+                        brem -= bstep;
+                    }
+                    if (e.has_status && (e.bss_status == NL80211_BSS_STATUS_ASSOCIATED ||
+                                         e.bss_status == NL80211_BSS_STATUS_IBSS_JOINED)) {
+                        *out = e;
+                        found = true;
+                    }
+                }
+                int step = (int)NLA_ALIGN_LEN(na->nla_len);
+                p += step;
+                rem -= step;
+            }
+        }
+    }
+    close(fd);
+    return found;
+}
 
 static int cmp_bss_signal(const void *a, const void *b) {
     const bss_entry_t *ba = (const bss_entry_t *)a;
@@ -697,17 +797,66 @@ static int cmd_load(void) {
     if (find_rt_iface(ifname, sizeof(ifname)))
         printf("[+] Dongle ready: %s\n", ifname);
     else
-        printf("[i] Modules loaded. Plug RT5370 OTG dongle to spawn wlan1.\n");
+        printf("[i] Modules loaded. Plug RT5370 OTG dongle to spawn ra0.\n");
     return 0;
 }
 
+static const char *get_ip_bin(void) {
+    if (access("/system/bin/ip", X_OK) == 0) return "/system/bin/ip";
+    if (access("/usr/bin/ip", X_OK) == 0) return "/usr/bin/ip";
+    if (access("/sbin/ip", X_OK) == 0) return "/sbin/ip";
+    return "ip";
+}
+
 static void run_ip_cmd(const char *args) {
-    const char *ipbin = access("/system/bin/ip", X_OK) == 0 ? "/system/bin/ip" : "/usr/bin/ip";
-    if (access(ipbin, X_OK) != 0) ipbin = "/sbin/ip";
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "%s %s >/dev/null 2>&1", ipbin, args);
+    snprintf(cmd, sizeof(cmd), "%s %s >/dev/null 2>&1", get_ip_bin(), args);
     int r = system(cmd);
     (void)r;
+}
+
+static bool get_route_table_info(const char *ifname, char *gw_out, size_t gw_sz, bool *rule_active) {
+    gw_out[0] = '\0';
+    *rule_active = false;
+    const char *ipbin = get_ip_bin();
+    char cmd[256], line[256];
+
+    snprintf(cmd, sizeof(cmd), "%s rule show 2>/dev/null", ipbin);
+    FILE *fp = popen(cmd, "r");
+    if (fp) {
+        while (fgets(line, sizeof(line), fp)) {
+            if (strstr(line, RT_RULE_PRIO ":") && strstr(line, "lookup " RT_ROUTE_TABLE)) {
+                *rule_active = true;
+                break;
+            }
+        }
+        pclose(fp);
+    }
+
+    snprintf(cmd, sizeof(cmd), "%s -4 route show table " RT_ROUTE_TABLE " 2>/dev/null", ipbin);
+    fp = popen(cmd, "r");
+    bool has_default = false;
+    if (fp) {
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "default ", 8) == 0 && strstr(line, ifname)) {
+                char *via = strstr(line, "via ");
+                if (via) {
+                    via += 4;
+                    char *sp = via;
+                    while (*sp && !isspace((unsigned char)*sp)) sp++;
+                    size_t len = (size_t)(sp - via);
+                    if (len > 0 && len < gw_sz) {
+                        memcpy(gw_out, via, len);
+                        gw_out[len] = '\0';
+                    }
+                }
+                has_default = true;
+                break;
+            }
+        }
+        pclose(fp);
+    }
+    return has_default;
 }
 
 static void stop_client_daemons(void) {
@@ -721,7 +870,9 @@ static void stop_client_daemons(void) {
             unlink(pids[i]);
         }
     }
-    run_ip_cmd("rule del prio 100");
+    run_ip_cmd("rule del prio " RT_WLAN0_PRIO);
+    run_ip_cmd("rule del prio " RT_RULE_PRIO);
+    run_ip_cmd("route flush table " RT_ROUTE_TABLE);
     run_ip_cmd("route flush table 99");
 }
 
@@ -745,11 +896,13 @@ static int cmd_unload(void) {
 static int cmd_status(void) {
     int loaded = 0;
     printf("=== InnovaTex Ralink RT5370 Status ===\n");
-    printf("Modules  : ");
+    for (int i = 0; i < NUM_MODS; i++) {
+        if (module_is_loaded(MOD_ORDER[i])) loaded++;
+    }
+    printf("Modules  : %d/%d loaded (", loaded, NUM_MODS);
     for (int i = 0; i < NUM_MODS; i++) {
         bool on = module_is_loaded(MOD_ORDER[i]);
-        if (on) loaded++;
-        printf("%s(%s)%s", MOD_ORDER[i], on ? "OK" : "-", i == NUM_MODS - 1 ? "\n" : " ");
+        printf("%s:%s%s", MOD_ORDER[i], on ? "OK" : "-", i == NUM_MODS - 1 ? ")\n" : " ");
     }
 
     /* Check USB 148f:* */
@@ -766,7 +919,7 @@ static int cmd_status(void) {
             if (read_line_file(vp, v, sizeof(v)) && read_line_file(pp, p, sizeof(p))) {
                 if (strcasecmp(v, "148f") == 0) {
                     read_line_file(prp, pr, sizeof(pr));
-                    printf("USB      : %s:%s (%s) [%s]\n", v, p, pr, de->d_name);
+                    printf("USB      : %s:%s (%s) [bus %s]\n", v, p, pr, de->d_name);
                     usb_found = true;
                 }
             }
@@ -777,19 +930,64 @@ static int cmd_status(void) {
 
     char ifname[IFNAMSIZ];
     if (find_rt_iface(ifname, sizeof(ifname))) {
-        char mac[64] = "?", ip[64] = "none";
-        char mp[256];
+        char mac[64] = "?", ip[64] = "none", car[8] = "0";
+        char mp[256], cp[256];
         snprintf(mp, sizeof(mp), "/sys/class/net/%s/address", ifname);
+        snprintf(cp, sizeof(cp), "/sys/class/net/%s/carrier", ifname);
         read_line_file(mp, mac, sizeof(mac));
+        read_line_file(cp, car, sizeof(car));
+        bool up = iface_is_up(ifname);
         iface_get_ipv4(ifname, ip, sizeof(ip));
         unsigned int ifidx = if_nametoindex(ifname);
         iface_nl_info_t nl = nl80211_get_iface_info(ifidx);
-        printf("Iface    : %s (%s) | MAC: %s | IP: %s\n",
-               ifname, iface_is_up(ifname) ? "UP" : "DOWN", mac, ip);
+
+        bss_entry_t assoc;
+        bool has_assoc = (nl.ok && nl.iftype == NL80211_IFTYPE_STATION)
+                         ? nl80211_get_associated_bss(ifidx, &assoc)
+                         : false;
+
+        int freq = (int)nl.freq;
+        if (freq == 0 && has_assoc && assoc.freq > 0)
+            freq = assoc.freq;
+        int ch = freq_to_chan(freq);
+
+        printf("Iface    : %s (%s) | MAC: %s\n", ifname, up ? "UP" : "DOWN", mac);
         if (nl.ok) {
-            printf("Wireless : mode=%s | ch=%d (%u MHz) | txpower=%.2f dBm\n",
-                   iftype_str(nl.iftype), freq_to_chan((int)nl.freq), nl.freq, nl.txpower_mbm / 100.0);
+            if (ch > 0)
+                printf("Mode     : %s | Channel: %d (%d MHz) | TX Power: %.2f dBm\n",
+                       iftype_str(nl.iftype), ch, freq, nl.txpower_mbm / 100.0);
+            else
+                printf("Mode     : %s | Channel: - | TX Power: %.2f dBm\n",
+                       iftype_str(nl.iftype), nl.txpower_mbm / 100.0);
+        } else {
+            printf("Mode     : unknown (need root for nl80211)\n");
         }
+
+        if (nl.ok && nl.iftype == NL80211_IFTYPE_MONITOR) {
+            printf("Wi-Fi    : Monitor mode (capture / packet injection ready)\n");
+        } else if (has_assoc || car[0] == '1') {
+            const char *ssid_name = nl.ssid[0] ? nl.ssid : (assoc.ssid[0] ? assoc.ssid : "<hidden>");
+            if (has_assoc) {
+                printf("Wi-Fi    : Connected -> \"%s\" (%02x:%02x:%02x:%02x:%02x:%02x) | Signal: %d dBm\n",
+                       ssid_name,
+                       assoc.bssid[0], assoc.bssid[1], assoc.bssid[2],
+                       assoc.bssid[3], assoc.bssid[4], assoc.bssid[5],
+                       assoc.signal_mbm / 100);
+            } else {
+                printf("Wi-Fi    : Connected -> \"%s\"\n", ssid_name);
+            }
+        } else {
+            printf("Wi-Fi    : Disconnected\n");
+        }
+
+        char gw[64] = "";
+        bool rule_active = false;
+        bool route_ok = get_route_table_info(ifname, gw, sizeof(gw), &rule_active);
+        printf("Network  : IP: %s | GW: %s | Route: %s\n",
+               ip,
+               gw[0] ? gw : "none",
+               (route_ok && rule_active) ? "table " RT_ROUTE_TABLE " ACTIVE (prio " RT_RULE_PRIO ")"
+                                         : (route_ok ? "table " RT_ROUTE_TABLE " (no rule)" : "inactive"));
     } else {
         printf("Iface    : none (%d/%d modules loaded)\n", loaded, NUM_MODS);
     }
@@ -925,7 +1123,7 @@ static int cmd_connect(const char *ssid, const char *psk) {
     }
     printf("[+] Associated with \"%s\"! Requesting IP via DHCP...\n", ssid);
 
-    /* Run DHCP + Android Policy Routing (table 99 prio 100) + DNS */
+    /* Run DHCP + Android Policy Routing (table 200 prio 100 — avoids netd table 99 legacy_system!) + DNS */
     if (access("/usr/bin/dhcpcd", X_OK) == 0 || access("/sbin/dhcpcd", X_OK) == 0) {
         const char *dh = access("/usr/bin/dhcpcd", X_OK) == 0 ? "/usr/bin/dhcpcd" : "/sbin/dhcpcd";
         pid_t dp = fork();
@@ -934,17 +1132,26 @@ static int cmd_connect(const char *ssid, const char *psk) {
             _exit(127);
         }
         waitpid(dp, &st, 0);
-        /* Mirror default route into Android-visible table 99 prio 100 */
-        char sync_cmd[512];
+        /* Mirror routes into dedicated table 200 (prio 100) so Android netd never flushes it */
+        char sync_cmd[2048];
         snprintf(sync_cmd, sizeof(sync_cmd),
-                 "GW=$(ip -4 route show dev %s | awk '/default/{print $3; exit}'); "
-                 "NET=$(ip -4 route show dev %s | awk '/proto kernel/{print $1; exit}'); "
-                 "ip rule del prio 100 2>/dev/null || true; "
-                 "ip route flush table 99 2>/dev/null || true; "
-                 "[ -n \"$NET\" ] && ip route replace \"$NET\" dev %s table 99; "
-                 "[ -n \"$GW\" ] && ip route replace default via \"$GW\" dev %s table 99 && ip rule add from all lookup 99 prio 100; "
+                 "IPBIN=%s; "
+                 "GW=$($IPBIN -4 route show dev %s | awk '/default/{print $3; exit}'); "
+                 "NET=$($IPBIN -4 route show dev %s proto kernel | awk '{print $1; exit}'); "
+                 "SRC=$($IPBIN -4 addr show dev %s | awk '/inet /{split($2,a,\"/\"); print a[1]; exit}'); "
+                 "W0IP=$($IPBIN -4 addr show dev wlan0 2>/dev/null | awk '/inet /{split($2,a,\"/\"); print a[1]; exit}'); "
+                 "$IPBIN rule del prio " RT_WLAN0_PRIO " 2>/dev/null || true; "
+                 "$IPBIN rule del prio " RT_RULE_PRIO " 2>/dev/null || true; "
+                 "$IPBIN route flush table " RT_ROUTE_TABLE " 2>/dev/null || true; "
+                 "[ -n \"$W0IP\" ] && $IPBIN rule add from \"$W0IP\" lookup wlan0 prio " RT_WLAN0_PRIO " 2>/dev/null || true; "
+                 "[ -n \"$NET\" ] && [ -n \"$SRC\" ] && $IPBIN route replace \"$NET\" dev %s scope link src \"$SRC\" table " RT_ROUTE_TABLE "; "
+                 "if [ -n \"$GW\" ]; then "
+                 "  $IPBIN route replace \"$GW/32\" dev %s scope link table " RT_ROUTE_TABLE " 2>/dev/null || true; "
+                 "  $IPBIN route replace default via \"$GW\" dev %s onlink table " RT_ROUTE_TABLE "; "
+                 "  $IPBIN rule add from all lookup " RT_ROUTE_TABLE " prio " RT_RULE_PRIO "; "
+                 "fi; "
                  "printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf",
-                 ifname, ifname, ifname, ifname);
+                 get_ip_bin(), ifname, ifname, ifname, ifname, ifname, ifname);
         int sr = system(sync_cmd);
         (void)sr;
     } else if (access("/data/adb/ap/bin/busybox", X_OK) == 0) {
@@ -959,13 +1166,19 @@ static int cmd_connect(const char *ssid, const char *psk) {
                     "  bound|renew)\n"
                     "    /system/bin/ip addr flush dev \"$interface\"\n"
                     "    /system/bin/ip addr add \"$ip/$mask\" dev \"$interface\"\n"
-                    "    /system/bin/ip rule del prio 100 2>/dev/null || true\n"
-                    "    /system/bin/ip route flush table 99 2>/dev/null || true\n"
-                    "    [ -n \"$subnet\" ] && [ -n \"$mask\" ] && /system/bin/ip route replace \"$subnet/$mask\" dev \"$interface\" src \"$ip\" table 99 2>/dev/null || true\n"
-                    "    if [ -n \"$router\" ]; then\n"
-                    "      /system/bin/ip route replace default via \"$router\" dev \"$interface\" table 99\n"
-                    "      /system/bin/ip route replace default via \"$router\" dev \"$interface\" table main 2>/dev/null || true\n"
-                    "      /system/bin/ip rule add from all lookup 99 prio 100\n"
+                    "    /system/bin/ip rule del prio " RT_WLAN0_PRIO " 2>/dev/null || true\n"
+                    "    /system/bin/ip rule del prio " RT_RULE_PRIO " 2>/dev/null || true\n"
+                    "    /system/bin/ip route flush table " RT_ROUTE_TABLE " 2>/dev/null || true\n"
+                    "    W0IP=$(/system/bin/ip -4 addr show dev wlan0 2>/dev/null | sed -n 's/.*inet \\([0-9.]*\\)\\/.*/\\1/p' | head -n 1)\n"
+                    "    [ -n \"$W0IP\" ] && /system/bin/ip rule add from \"$W0IP\" lookup wlan0 prio " RT_WLAN0_PRIO " 2>/dev/null || true\n"
+                    "    NET=$(/system/bin/ip -4 route show dev \"$interface\" proto kernel 2>/dev/null | head -n 1 | cut -d' ' -f1)\n"
+                    "    [ -n \"$NET\" ] && /system/bin/ip route replace \"$NET\" dev \"$interface\" scope link src \"$ip\" table " RT_ROUTE_TABLE " 2>/dev/null || true\n"
+                    "    GW=$(echo \"$router\" | cut -d' ' -f1)\n"
+                    "    if [ -n \"$GW\" ]; then\n"
+                    "      /system/bin/ip route replace \"$GW/32\" dev \"$interface\" scope link src \"$ip\" table " RT_ROUTE_TABLE " 2>/dev/null || true\n"
+                    "      /system/bin/ip route replace default via \"$GW\" dev \"$interface\" onlink table " RT_ROUTE_TABLE "\n"
+                    "      /system/bin/ip route replace default via \"$GW\" dev \"$interface\" onlink table main 2>/dev/null || true\n"
+                    "      /system/bin/ip rule add from all lookup " RT_ROUTE_TABLE " prio " RT_RULE_PRIO "\n"
                     "    fi\n"
                     "    for rc in /data/data/com.termux/files/usr/etc/resolv.conf /data/local/tmp/chrootarch/etc/resolv.conf; do\n"
                     "      if [ -d \"$(dirname \"$rc\")\" ]; then\n"
@@ -974,9 +1187,9 @@ static int cmd_connect(const char *ssid, const char *psk) {
                     "          echo \"nameserver 1.1.1.1\"\n"
                     "          echo \"nameserver 8.8.8.8\"\n"
                     "        } > \"$rc\"\n"
+                    "        chmod 0644 \"$rc\" 2>/dev/null || true\n"
                     "      fi\n"
                     "    done\n"
-                    "    setprop net.dns1 1.1.1.1 2>/dev/null || true\n"
                     "    ;;\n"
                     "esac\n");
             fclose(hf);
@@ -991,9 +1204,13 @@ static int cmd_connect(const char *ssid, const char *psk) {
         fprintf(stderr, "[!] Associated, but no dhcpcd/busybox udhcpc found for automatic IP.\n");
     }
 
-    char ip[64] = "none";
+    char ip[64] = "none", gw[64] = "";
+    bool rule_active = false;
     iface_get_ipv4(ifname, ip, sizeof(ip));
-    printf("[+] Connected: %s IP=%s (table 99 prio 100 + DNS 1.1.1.1 active)\n", ifname, ip);
+    bool route_ok = get_route_table_info(ifname, gw, sizeof(gw), &rule_active);
+    printf("[+] Connected: %s | IP=%s | GW=%s | Route=%s\n",
+           ifname, ip, gw[0] ? gw : "none",
+           (route_ok && rule_active) ? "table " RT_ROUTE_TABLE " ACTIVE" : "FAILED");
     return 0;
 }
 
@@ -1001,16 +1218,16 @@ static void usage(void) {
     printf(
         "InnovaTex Ralink RT5370 Controller (rt5370) — Pure C / nl80211\n"
         "Usage:\n"
-        "  rt5370 status                  Show modules, USB 148f:5370, iface, mode, IP\n"
+        "  rt5370 status                  Show modules, USB, mode, SSID, signal, IP & route\n"
         "  rt5370 load                    Load 6 kernel modules + firmware fallback\n"
         "  rt5370 unload                  Stop daemons & unload all 6 modules cleanly\n"
-        "  rt5370 up | down               Bring wlan1 interface UP / DOWN\n"
+        "  rt5370 up | down               Bring ra0 interface UP / DOWN\n"
         "  rt5370 scan                    Scan 2.4 GHz Wi-Fi SSIDs (pure nl80211)\n"
-        "  rt5370 monitor [ch]            Switch wlan1 to Monitor Mode (optional ch 1-14)\n"
-        "  rt5370 managed                 Switch wlan1 back to Managed (Station) mode\n"
+        "  rt5370 monitor [ch]            Switch ra0 to Monitor Mode (optional ch 1-14)\n"
+        "  rt5370 managed                 Switch ra0 back to Managed (Station) mode\n"
         "  rt5370 ch <1-14>               Set channel in Monitor Mode\n"
-        "  rt5370 connect <SSID> [PASS]   Connect wlan1 to Wi-Fi AP + DHCP\n"
-        "  rt5370 disconnect              Disconnect wlan1 & stop wpa_supplicant\n"
+        "  rt5370 connect <SSID> [PASS]   Connect ra0 to Wi-Fi AP + DHCP + table 200 route\n"
+        "  rt5370 disconnect              Disconnect ra0 & clean routing table 200\n"
     );
 }
 
@@ -1021,8 +1238,11 @@ int main(int argc, char **argv) {
     }
 
     const char *cmd = argv[1];
-    if (strcmp(cmd, "status") == 0)
+    if (strcmp(cmd, "status") == 0) {
+        if (geteuid() != 0)
+            (void)ensure_root_or_reexec(argc, argv); /* Re-exec as root if su exists for nl80211/routes */
         return cmd_status();
+    }
 
     if (ensure_root_or_reexec(argc, argv) != 0)
         return 1;
@@ -1064,7 +1284,7 @@ int main(int argc, char **argv) {
             run_ip_cmd(fl);
             iface_set_flags(ifname, false);
         }
-        printf("[+] Disconnected (routing rule prio 100 & table 99 cleaned).\n");
+        printf("[+] Disconnected (routing rule prio " RT_RULE_PRIO " & table " RT_ROUTE_TABLE " cleaned).\n");
         return 0;
     }
 
