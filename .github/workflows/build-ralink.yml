@@ -135,6 +135,8 @@ jobs:
               if sv != cv:
                   diffs.append((k, sv, cv))
           print(f"=== NON-VENDOR KCONFIG DIFFS AFTER olddefconfig ({len(diffs)}) ===")
+          flipped = [(k, sv, cv) for k, sv, cv in diffs if sv != "<absent>" and cv != "<absent>"]
+          print(f"  Flipped flags ({len(flipped)}): {flipped}")
           for k, sv, cv in diffs[:80]:
               print(f"  {k}: stock={sv} -> ksrc={cv}")
           PY
@@ -178,9 +180,10 @@ jobs:
           unsigned long s_ieee80211_tx_info = sizeof(struct ieee80211_tx_info);
           unsigned long s_tx_rate_ctrl = sizeof(struct ieee80211_tx_rate_control);
           unsigned long o_txrc_hw = offsetof(struct ieee80211_tx_rate_control, hw);
-          unsigned long o_txrc_sta = offsetof(struct ieee80211_tx_rate_control, sta);
+          unsigned long o_txrc_sband = offsetof(struct ieee80211_tx_rate_control, sband);
           unsigned long o_txrc_skb = offsetof(struct ieee80211_tx_rate_control, skb);
-          unsigned long o_txrc_short_pre = offsetof(struct ieee80211_tx_rate_control, short_preamble);
+          unsigned long o_txrc_mask = offsetof(struct ieee80211_tx_rate_control, rate_idx_mask);
+          unsigned long o_txrc_bss = offsetof(struct ieee80211_tx_rate_control, bss);
           unsigned long s_rate_ctrl_ops = sizeof(struct rate_control_ops);
           unsigned long s_led_classdev = sizeof(struct led_classdev);
           unsigned long o_led_flags = offsetof(struct led_classdev, flags);
@@ -229,9 +232,10 @@ jobs:
               "o_hw_flags": 88,
               "o_hw_queues": 120,
               "o_txrc_hw": 0,
-              "o_txrc_sta": 8,
+              "o_txrc_sband": 8,
               "o_txrc_skb": 24,
-              "o_txrc_short_pre": 56,
+              "o_txrc_mask": 40,
+              "o_txrc_bss": 56,
               "o_led_flags": 16,
               "o_led_dev": 64,
               "o_led_node": 80,
