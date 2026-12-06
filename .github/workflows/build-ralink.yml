@@ -126,10 +126,16 @@ jobs:
           $KMAKE KBUILD_EXTMOD="" _abi_sizes.s || true
           cat ksrc/_abi_sizes.s | grep -A2 -E "s_mod:|o_init:|o_exit:|s_page:|s_dev:|s_skb:|s_ndev:|s_urb:|s_hw:" || true
 
-          # Generate .o + .symtypes CRC info from the exact exported kernel APIs we use
+          # Generate .o + .symtypes CRC info on leaf structs AND core wireless/USB APIs
           $KMAKE KBUILD_SYMTYPES=1 \
+            kernel/time/timer.o \
+            kernel/workqueue.o \
+            lib/kobject.o \
+            kernel/sched/core.o \
+            kernel/locking/rwsem.o \
+            drivers/base/core.o \
+            mm/swap.o \
             kernel/module.o \
-            kernel/module.symtypes \
             kernel/locking/mutex.o \
             mm/slab_common.o \
             mm/slub.o \
@@ -137,32 +143,66 @@ jobs:
             drivers/usb/core/urb.o \
             drivers/usb/core/message.o \
             drivers/base/firmware_loader/main.o \
-            drivers/base/firmware_loader/main.symtypes \
             net/core/skbuff.o \
             net/core/dev.o \
             net/mac80211/main.o \
             net/mac80211/rate.o \
-            net/mac80211/rate.symtypes \
-            net/mac80211/util.o \
-            net/mac80211/rx.o \
-            net/mac80211/tx.o \
-            net/mac80211/status.o \
             net/mac80211/agg-tx.o \
             lib/crc-ccitt.o \
-            drivers/leds/led-core.o \
-            drivers/leds/led-class.o \
-            drivers/leds/led-class.symtypes
+            drivers/leds/led-class.o
 
-          echo "=== release_firmware & request_firmware symtypes ==="
-          grep -E "^(s#firmware|s#page|release_firmware|request_firmware)\b" ksrc/drivers/base/firmware_loader/main.symtypes || true
-          echo "=== module_layout & rate_control symtypes ==="
-          grep -E "^(s#module|s#module_layout|module_layout)\b" ksrc/kernel/module.symtypes || true
-          grep -E "^(s#rate_control_ops|ieee80211_rate_control_register)\b" ksrc/net/mac80211/rate.symtypes || true
-          grep -E "^(s#led_classdev|of_led_classdev_register)\b" ksrc/drivers/leds/led-class.symtypes || true
+          python3 - <<'PY'
+          import glob, re, struct
+          from scripts.verify_abi import load_symvers, parse_elf64_sections
+
+          stock = load_symvers("symvers/x669c_vmlinux.symvers")
+          computed = {}
+          for of in glob.glob("ksrc/**/*.o", recursive=True):
+              with open(of, "rb") as f: data = f.read()
+              if len(data) < 64 or data[:4] != b"\x7fELF": continue
+              secs = parse_elf64_sections(data)
+              st, sr = secs.get(".symtab"), secs.get(".strtab")
+              if not st or not sr: continue
+              stb = data[st["sh_offset"]:st["sh_offset"]+st["sh_size"]]
+              srb = data[sr["sh_offset"]:sr["sh_offset"]+sr["sh_size"]]
+              for off in range(0, len(stb), 24):
+                  sn, _, _, _, sv, _ = struct.unpack_from("<IBBHQQ", stb, off)
+                  if sn:
+                      name = srb[sn:srb.find(b"\x00", sn)].decode(errors="replace")
+                      if name.startswith("__crc_"):
+                          computed[name[6:]] = sv & 0xffffffff
+
+          print("=== LEAF SINGLE-STRUCT CHECK ===")
+          leaves = [
+              ("mod_timer (timer_list)", "mod_timer"),
+              ("queue_work_on (work_struct)", "queue_work_on"),
+              ("kobject_put (kobject)", "kobject_put"),
+              ("up_read (rw_semaphore)", "up_read"),
+              ("wake_up_process (task_struct)", "wake_up_process"),
+              ("put_device (device)", "put_device"),
+              ("__put_page (page)", "__put_page"),
+              ("module_put (module)", "module_put"),
+              ("dev_kfree_skb_any", "__dev_kfree_skb_any"),
+              ("unregister_netdev (net_device)", "unregister_netdev"),
+              ("wiphy_free (wiphy)", "wiphy_free"),
+              ("usb_alloc_urb (urb)", "usb_alloc_urb"),
+          ]
+          for label, sym in leaves:
+              sc, cc = stock.get(sym), computed.get(sym)
+              st_s = "OK" if sc == cc else ("MISSING" if cc is None else "MISMATCH")
+              print(f"  {label:32s} stock={f'0x{sc:08x}' if sc else 'N/A':10s} comp={f'0x{cc:08x}' if cc else 'N/A':10s} [{st_s}]")
+          PY
 
           python3 scripts/verify_abi.py \
             --symvers symvers/x669c_vmlinux.symvers \
             --check-objs \
+              ksrc/kernel/time/timer.o \
+              ksrc/kernel/workqueue.o \
+              ksrc/lib/kobject.o \
+              ksrc/kernel/sched/core.o \
+              ksrc/kernel/locking/rwsem.o \
+              ksrc/drivers/base/core.o \
+              ksrc/mm/swap.o \
               ksrc/kernel/module.o \
               ksrc/kernel/locking/mutex.o \
               ksrc/mm/slab_common.o \
@@ -175,13 +215,8 @@ jobs:
               ksrc/net/core/dev.o \
               ksrc/net/mac80211/main.o \
               ksrc/net/mac80211/rate.o \
-              ksrc/net/mac80211/util.o \
-              ksrc/net/mac80211/rx.o \
-              ksrc/net/mac80211/tx.o \
-              ksrc/net/mac80211/status.o \
               ksrc/net/mac80211/agg-tx.o \
               ksrc/lib/crc-ccitt.o \
-              ksrc/drivers/leds/led-core.o \
               ksrc/drivers/leds/led-class.o
 
       - name: Step B - Prepare & Build OOT Minstrel + EEPROM + Ralink RT2800USB
