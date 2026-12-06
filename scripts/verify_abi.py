@@ -112,6 +112,8 @@ def check_objs(obj_patterns, stock_syms):
 				mismatches.append((name, crc, stock_syms[name]))
 
 	print(f"[ABI GATE] Matched against stock vmlinux: {matched}, Mismatched: {len(mismatches)}")
+	matched_names = [n for n, c in sorted(computed.items()) if stock_syms.get(n) == c]
+	print(f"[ABI GATE] Matched symbols ({len(matched_names)}): {', '.join(matched_names[:60])}")
 	print("[ABI GATE] Critical symbol check:")
 	crit_fail = False
 	for s in CRITICAL_SYMBOLS:

@@ -101,9 +101,35 @@ jobs:
           export PATH="$CLANG_BIN:$PATH"
           KMAKE="make -C ksrc -j$(nproc) ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
 
-          # Generate .tmp_*.ver CRC headers from the exact exported kernel APIs we use
-          $KMAKE \
+          # Dump struct sizes/offsets vs mm_defrag_ko.ko (0x170 init, 0x368 exit, 0x3c0 size)
+          python3 - <<'PY'
+          import subprocess
+          code = r'''#include <linux/module.h>
+          #include <linux/usb.h>
+          #include <linux/skbuff.h>
+          #include <linux/netdevice.h>
+          #include <linux/firmware.h>
+          #include <net/mac80211.h>
+          unsigned long s_mod = sizeof(struct module);
+          unsigned long o_init = offsetof(struct module, init);
+          unsigned long o_exit = offsetof(struct module, exit);
+          unsigned long s_page = sizeof(struct page);
+          unsigned long s_dev = sizeof(struct device);
+          unsigned long s_skb = sizeof(struct sk_buff);
+          unsigned long s_ndev = sizeof(struct net_device);
+          unsigned long s_urb = sizeof(struct urb);
+          unsigned long s_hw = sizeof(struct ieee80211_hw);
+          '''
+          with open("ksrc/_abi_sizes.c", "w") as f:
+              f.write(code)
+          PY
+          $KMAKE KBUILD_EXTMOD="" _abi_sizes.s || true
+          cat ksrc/_abi_sizes.s | grep -A2 -E "s_mod:|o_init:|o_exit:|s_page:|s_dev:|s_skb:|s_ndev:|s_urb:|s_hw:" || true
+
+          # Generate .o + .symtypes CRC info from the exact exported kernel APIs we use
+          $KMAKE KBUILD_SYMTYPES=1 \
             kernel/module.o \
+            kernel/module.symtypes \
             kernel/locking/mutex.o \
             mm/slab_common.o \
             mm/slub.o \
@@ -111,10 +137,12 @@ jobs:
             drivers/usb/core/urb.o \
             drivers/usb/core/message.o \
             drivers/base/firmware_loader/main.o \
+            drivers/base/firmware_loader/main.symtypes \
             net/core/skbuff.o \
             net/core/dev.o \
             net/mac80211/main.o \
             net/mac80211/rate.o \
+            net/mac80211/rate.symtypes \
             net/mac80211/util.o \
             net/mac80211/rx.o \
             net/mac80211/tx.o \
@@ -122,7 +150,15 @@ jobs:
             net/mac80211/agg-tx.o \
             lib/crc-ccitt.o \
             drivers/leds/led-core.o \
-            drivers/leds/led-class.o
+            drivers/leds/led-class.o \
+            drivers/leds/led-class.symtypes
+
+          echo "=== release_firmware & request_firmware symtypes ==="
+          grep -E "^(s#firmware|s#page|release_firmware|request_firmware)\b" ksrc/drivers/base/firmware_loader/main.symtypes || true
+          echo "=== module_layout & rate_control symtypes ==="
+          grep -E "^(s#module|s#module_layout|module_layout)\b" ksrc/kernel/module.symtypes || true
+          grep -E "^(s#rate_control_ops|ieee80211_rate_control_register)\b" ksrc/net/mac80211/rate.symtypes || true
+          grep -E "^(s#led_classdev|of_led_classdev_register)\b" ksrc/drivers/leds/led-class.symtypes || true
 
           python3 scripts/verify_abi.py \
             --symvers symvers/x669c_vmlinux.symvers \
