@@ -151,7 +151,34 @@ static int ensure_root_or_reexec(int argc, char **argv) {
     return -1;
 }
 
-/* Auto-detect rt2800usb network interface (e.g. wlan1) */
+static bool iface_set_flags(const char *ifname, bool up);
+
+static void ensure_safe_ifname(char *ifname, size_t sz) {
+    if (geteuid() != 0) return;
+    if (strncmp(ifname, "wlan", 4) != 0 && strncmp(ifname, "p2p", 3) != 0 && strncmp(ifname, "ap", 2) != 0)
+        return;
+
+    /*
+     * Stock MediaTek wlan_drv_gen4m.ko registers an inetaddr_notifier (netdev_event)
+     * that blindly casts netdev_priv() on ANY interface starting with "wlan" or "p2p",
+     * causing a kernel panic (LIST_POISON1) when an external USB dongle with an IPv4
+     * address is unplugged. Renaming wlan1 -> ra0 bypasses wlan_drv_gen4m completely.
+     */
+    iface_set_flags(ifname, false);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
+    snprintf(ifr.ifr_newname, IFNAMSIZ, "ra0");
+    if (ioctl(fd, SIOCSIFNAME, &ifr) == 0) {
+        fprintf(stderr, "[i] Renamed %s -> ra0 (anti-MTK wlan_drv_gen4m panic guard)\n", ifname);
+        snprintf(ifname, sz, "ra0");
+    }
+    close(fd);
+}
+
+/* Auto-detect rt2800usb network interface (and safely rename wlan* -> ra0) */
 static bool find_rt_iface(char *out, size_t out_sz) {
     DIR *d = opendir("/sys/class/net");
     if (!d) return false;
@@ -168,6 +195,7 @@ static bool find_rt_iface(char *out, size_t out_sz) {
             if (strcmp(base, "rt2800usb") == 0) {
                 snprintf(out, out_sz, "%.*s", (int)(out_sz - 1), de->d_name);
                 closedir(d);
+                ensure_safe_ifname(out, out_sz);
                 return true;
             }
         }
@@ -673,6 +701,15 @@ static int cmd_load(void) {
     return 0;
 }
 
+static void run_ip_cmd(const char *args) {
+    const char *ipbin = access("/system/bin/ip", X_OK) == 0 ? "/system/bin/ip" : "/usr/bin/ip";
+    if (access(ipbin, X_OK) != 0) ipbin = "/sbin/ip";
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "%s %s >/dev/null 2>&1", ipbin, args);
+    int r = system(cmd);
+    (void)r;
+}
+
 static void stop_client_daemons(void) {
     const char *pids[] = {"/tmp/rt5370_wpa.pid", "/data/local/tmp/rt5370_wpa.pid",
                           "/tmp/rt5370_dhcp.pid", "/data/local/tmp/rt5370_dhcp.pid"};
@@ -684,6 +721,8 @@ static void stop_client_daemons(void) {
             unlink(pids[i]);
         }
     }
+    run_ip_cmd("rule del prio 100");
+    run_ip_cmd("route flush table 99");
 }
 
 static int cmd_unload(void) {
@@ -886,17 +925,28 @@ static int cmd_connect(const char *ssid, const char *psk) {
     }
     printf("[+] Associated with \"%s\"! Requesting IP via DHCP...\n", ssid);
 
-    /* Run DHCP */
+    /* Run DHCP + Android Policy Routing (table 99 prio 100) + DNS */
     if (access("/usr/bin/dhcpcd", X_OK) == 0 || access("/sbin/dhcpcd", X_OK) == 0) {
         const char *dh = access("/usr/bin/dhcpcd", X_OK) == 0 ? "/usr/bin/dhcpcd" : "/sbin/dhcpcd";
-        char dpid[256];
-        snprintf(dpid, sizeof(dpid), "%s/rt5370_dhcp.pid", tmp_dir);
         pid_t dp = fork();
         if (dp == 0) {
             execl(dh, "dhcpcd", "-1", "-4", ifname, (char *)NULL);
             _exit(127);
         }
         waitpid(dp, &st, 0);
+        /* Mirror default route into Android-visible table 99 prio 100 */
+        char sync_cmd[512];
+        snprintf(sync_cmd, sizeof(sync_cmd),
+                 "GW=$(ip -4 route show dev %s | awk '/default/{print $3; exit}'); "
+                 "NET=$(ip -4 route show dev %s | awk '/proto kernel/{print $1; exit}'); "
+                 "ip rule del prio 100 2>/dev/null || true; "
+                 "ip route flush table 99 2>/dev/null || true; "
+                 "[ -n \"$NET\" ] && ip route replace \"$NET\" dev %s table 99; "
+                 "[ -n \"$GW\" ] && ip route replace default via \"$GW\" dev %s table 99 && ip rule add from all lookup 99 prio 100; "
+                 "printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf",
+                 ifname, ifname, ifname, ifname);
+        int sr = system(sync_cmd);
+        (void)sr;
     } else if (access("/data/adb/ap/bin/busybox", X_OK) == 0) {
         char hook[256];
         snprintf(hook, sizeof(hook), "%s/rt5370_udhcpc.sh", tmp_dir);
@@ -909,7 +959,24 @@ static int cmd_connect(const char *ssid, const char *psk) {
                     "  bound|renew)\n"
                     "    /system/bin/ip addr flush dev \"$interface\"\n"
                     "    /system/bin/ip addr add \"$ip/$mask\" dev \"$interface\"\n"
-                    "    [ -n \"$router\" ] && /system/bin/ip route replace default via \"$router\" dev \"$interface\" table 97\n"
+                    "    /system/bin/ip rule del prio 100 2>/dev/null || true\n"
+                    "    /system/bin/ip route flush table 99 2>/dev/null || true\n"
+                    "    [ -n \"$subnet\" ] && [ -n \"$mask\" ] && /system/bin/ip route replace \"$subnet/$mask\" dev \"$interface\" src \"$ip\" table 99 2>/dev/null || true\n"
+                    "    if [ -n \"$router\" ]; then\n"
+                    "      /system/bin/ip route replace default via \"$router\" dev \"$interface\" table 99\n"
+                    "      /system/bin/ip route replace default via \"$router\" dev \"$interface\" table main 2>/dev/null || true\n"
+                    "      /system/bin/ip rule add from all lookup 99 prio 100\n"
+                    "    fi\n"
+                    "    for rc in /data/data/com.termux/files/usr/etc/resolv.conf /data/local/tmp/chrootarch/etc/resolv.conf; do\n"
+                    "      if [ -d \"$(dirname \"$rc\")\" ]; then\n"
+                    "        {\n"
+                    "          for d in $dns; do echo \"nameserver $d\"; done\n"
+                    "          echo \"nameserver 1.1.1.1\"\n"
+                    "          echo \"nameserver 8.8.8.8\"\n"
+                    "        } > \"$rc\"\n"
+                    "      fi\n"
+                    "    done\n"
+                    "    setprop net.dns1 1.1.1.1 2>/dev/null || true\n"
                     "    ;;\n"
                     "esac\n");
             fclose(hf);
@@ -926,7 +993,7 @@ static int cmd_connect(const char *ssid, const char *psk) {
 
     char ip[64] = "none";
     iface_get_ipv4(ifname, ip, sizeof(ip));
-    printf("[+] Connected: %s IP=%s\n", ifname, ip);
+    printf("[+] Connected: %s IP=%s (table 99 prio 100 + DNS 1.1.1.1 active)\n", ifname, ip);
     return 0;
 }
 
@@ -991,9 +1058,13 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "disconnect") == 0) {
         stop_client_daemons();
         char ifname[IFNAMSIZ];
-        if (find_rt_iface(ifname, sizeof(ifname)))
+        if (find_rt_iface(ifname, sizeof(ifname))) {
+            char fl[64];
+            snprintf(fl, sizeof(fl), "addr flush dev %s", ifname);
+            run_ip_cmd(fl);
             iface_set_flags(ifname, false);
-        printf("[+] Disconnected.\n");
+        }
+        printf("[+] Disconnected (routing rule prio 100 & table 99 cleaned).\n");
         return 0;
     }
 
