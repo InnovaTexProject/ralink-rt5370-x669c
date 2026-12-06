@@ -200,17 +200,41 @@ jobs:
                       if len(p) == 2: d[p[0]] = p[1]
               return d
 
+          drv_st = parse_st("ksrc/drivers/base/driver.symtypes")
+          bus_st = parse_st("ksrc/drivers/base/bus.symtypes")
+          pid_st = parse_st("ksrc/kernel/pid.symtypes")
+          crd_st = parse_st("ksrc/kernel/cred.symtypes")
           rw = parse_st("ksrc/kernel/locking/rwsem.symtypes")
-          sc_st = parse_st("ksrc/kernel/sched/core.symtypes")
-          print("\n=== task_struct field-type diff: rwsem vs sched/core ===")
-          print("rwsem s#task_struct == core s#task_struct?", rw.get("s#task_struct") == sc_st.get("s#task_struct"))
-          t_refs = sorted(set(re.findall(r"\b[stue]#[A-Za-z0-9_]+\b", rw.get("s#task_struct", ""))))
-          for t in t_refs:
-              rv = rw.get(t, "<absent>")
-              sv = sc_st.get(t, "<absent>")
-              if rv != sv:
-                  print(f"  DIFF {t}: rwsem={rv[:70]} | core={sv[:70]}")
-          PY
+
+          print("\n=== DIFF driver.symtypes (driver_unregister=OK) vs bus.symtypes (bus_unregister=BAD) ===")
+          all_keys = sorted(set(drv_st) & set(bus_st))
+          diffs = [k for k in all_keys if "#" in k and drv_st[k] != bus_st[k]]
+          print(f"Total shared #-keys: {len(all_keys)}, diffing keys: {len(diffs)}")
+          for k in diffs[:40]:
+              print(f"  {k}: drv={drv_st[k][:80]} | bus={bus_st[k][:80]}")
+
+          print("\n=== bus_unregister transitive deps in bus vs driver ===")
+          def tdeps(st, root):
+              seen, stack = set(), [root]
+              while stack:
+                  c = stack.pop()
+                  for m in re.findall(r"\b[stue]#[A-Za-z0-9_]+\b", st.get(c, "")):
+                      if m not in seen:
+                          seen.add(m); stack.append(m)
+              return seen
+          bd = tdeps(bus_st, "bus_unregister")
+          dd = tdeps(drv_st, "driver_unregister")
+          for k in sorted(bd):
+              if drv_st.get(k) != bus_st.get(k):
+                  print(f"  BUS_DEP_DIFF {k}: drv={drv_st.get(k,'<abs>')[:75]} | bus={bus_st.get(k,'<abs>')[:75]}")
+
+          print("\n=== put_pid (pid.symtypes) & __put_cred (cred.symtypes) transitive deps NOT in rwsem ===")
+          for name, st_map, root in [("put_pid", pid_st, "put_pid"), ("__put_cred", crd_st, "__put_cred")]:
+              d = tdeps(st_map, root)
+              print(f"  [{name}] total deps={len(d)}")
+              for k in sorted(d):
+                  if rw.get(k) != st_map.get(k):
+                      print(f"    {k}: rw={rw.get(k,'<abs>')[:60]} | {name}={st_map[k][:60]}")
 
           python3 scripts/verify_abi.py \
             --symvers symvers/x669c_vmlinux.symvers \
