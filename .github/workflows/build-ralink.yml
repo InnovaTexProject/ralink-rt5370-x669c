@@ -1,0 +1,216 @@
+name: Build Ralink RT5370 APatch Module (X669C)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout ralink-rt5370-x669c
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates curl flex git \
+            libelf-dev libssl-dev python3 tar xz-utils zip binutils-aarch64-linux-gnu
+
+      - name: Fetch AOSP Clang r383902 (11.0.1)
+        run: |
+          mkdir -p "$HOME/tc/clang-r383902"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902.tar.gz" \
+            -o /tmp/clang-r383902.tar.gz
+          tar -xzf /tmp/clang-r383902.tar.gz -C "$HOME/tc/clang-r383902"
+          rm -f /tmp/clang-r383902.tar.gz
+          "$HOME/tc/clang-r383902/bin/clang" --version
+          echo "CLANG_BIN=$HOME/tc/clang-r383902/bin" >> "$GITHUB_ENV"
+
+      - name: Shallow clone matching 4.19.191 MT6765 kernel headers
+        run: |
+          git clone --depth=1 \
+            https://github.com/ervinnasiri-99/android_kernel_general_g510_4.19.git \
+            ksrc
+          head -n 6 ksrc/Makefile
+
+      - name: Configure kernel headers matching stock X669C ABI
+        run: |
+          cp config/x669c_stock.config ksrc/.config
+          cat <<'EOF' >> ksrc/.config
+          CONFIG_LOCALVERSION="-00599-ga938e9a36bef-dirty"
+          # CONFIG_LOCALVERSION_AUTO is not set
+          CONFIG_EEPROM_93CX6=m
+          CONFIG_RT2X00=m
+          CONFIG_RT2X00_LIB=m
+          CONFIG_RT2X00_LIB_USB=m
+          CONFIG_RT2X00_LIB_FIRMWARE=y
+          CONFIG_RT2X00_LIB_CRYPTO=y
+          CONFIG_RT2X00_LIB_LEDS=y
+          CONFIG_RT2800_LIB=m
+          CONFIG_RT2800USB=m
+          CONFIG_RT2800USB_RT33XX=y
+          CONFIG_RT2800USB_RT35XX=y
+          CONFIG_RT2800USB_RT3573=y
+          CONFIG_RT2800USB_RT53XX=y
+          CONFIG_RT2800USB_RT55XX=y
+          CONFIG_RT2800USB_UNKNOWN=y
+          EOF
+
+          export PATH="$CLANG_BIN:$PATH"
+          make -C ksrc -j"$(nproc)" \
+            ARCH=arm64 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            olddefconfig
+
+          # Strip any stray '+' git-dirty marker from scripts/setlocalversion if present
+          make -C ksrc -j"$(nproc)" \
+            ARCH=arm64 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            LOCALVERSION="-00599-ga938e9a36bef-dirty" \
+            modules_prepare
+
+          REL="$(cat ksrc/include/config/kernel.release)"
+          echo "kernel.release=$REL"
+          test "$REL" = "4.19.191-00599-ga938e9a36bef-dirty"
+
+      - name: Step A - Genksyms ABI X-Ray Gate vs stock X669C Module.symvers
+        run: |
+          export PATH="$CLANG_BIN:$PATH"
+          KMAKE="make -C ksrc -j$(nproc) ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=-00599-ga938e9a36bef-dirty"
+
+          # Generate .tmp_*.ver CRC headers from the exact exported kernel APIs we use
+          $KMAKE \
+            kernel/module.o \
+            kernel/locking/mutex.o \
+            mm/slab_common.o \
+            drivers/usb/core/driver.o \
+            drivers/usb/core/urb.o \
+            drivers/usb/core/message.o \
+            drivers/base/firmware_loader/main.o \
+            net/core/skbuff.o \
+            net/core/dev.o \
+            net/mac80211/main.o \
+            net/mac80211/rate.o \
+            net/mac80211/util.o \
+            net/mac80211/rx.o \
+            net/mac80211/tx.o \
+            net/mac80211/status.o \
+            net/mac80211/agg-tx.o \
+            lib/crc-ccitt.o \
+            drivers/leds/led-core.o \
+            drivers/leds/led-class.o
+
+          python3 scripts/verify_abi.py \
+            --symvers symvers/x669c_vmlinux.symvers \
+            --check-ver-files \
+              "ksrc/kernel/**/.tmp_*.ver" \
+              "ksrc/mm/**/.tmp_*.ver" \
+              "ksrc/drivers/**/.tmp_*.ver" \
+              "ksrc/net/**/.tmp_*.ver" \
+              "ksrc/lib/**/.tmp_*.ver"
+
+      - name: Step B - Prepare & Build OOT Minstrel + EEPROM + Ralink RT2800USB
+        run: |
+          export PATH="$CLANG_BIN:$PATH"
+          python3 scripts/prepare_rc_minstrel.py --kernel-src ksrc --out-dir out_rc_minstrel
+          python3 scripts/patch_rt2x00.py --kernel-src ksrc
+
+          # Inject exact stock vmlinux CRCs so modpost stamps stock __versions CRCs cleanly
+          cp symvers/x669c_vmlinux.symvers ksrc/Module.symvers
+
+          KMAKE="make -C ksrc -j$(nproc) ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION=-00599-ga938e9a36bef-dirty"
+
+          # 1. Build eeprom_93cx6.ko
+          $KMAKE M="$PWD/ksrc/drivers/misc/eeprom" \
+            KBUILD_EXTRA_SYMBOLS="$PWD/symvers/x669c_vmlinux.symvers" \
+            modules
+
+          # 2. Build standalone rc80211_minstrel.ko (minstrel + minstrel_ht)
+          $KMAKE M="$PWD/out_rc_minstrel" \
+            KBUILD_EXTRA_SYMBOLS="$PWD/symvers/x669c_vmlinux.symvers" \
+            modules
+
+          # 3. Build Ralink rt2x00 / rt2800usb modules
+          $KMAKE M="$PWD/ksrc/drivers/net/wireless/ralink/rt2x00" \
+            KBUILD_EXTRA_SYMBOLS="$PWD/symvers/x669c_vmlinux.symvers $PWD/ksrc/drivers/misc/eeprom/Module.symvers" \
+            modules
+
+          mkdir -p out_kos
+          cp \
+            ksrc/drivers/misc/eeprom/eeprom_93cx6.ko \
+            out_rc_minstrel/rc80211_minstrel.ko \
+            ksrc/drivers/net/wireless/ralink/rt2x00/rt2x00lib.ko \
+            ksrc/drivers/net/wireless/ralink/rt2x00/rt2x00usb.ko \
+            ksrc/drivers/net/wireless/ralink/rt2x00/rt2800lib.ko \
+            ksrc/drivers/net/wireless/ralink/rt2x00/rt2800usb.ko \
+            out_kos/
+
+          ls -lh out_kos/
+          python3 scripts/verify_abi.py \
+            --symvers symvers/x669c_vmlinux.symvers \
+            --symvers ksrc/drivers/misc/eeprom/Module.symvers \
+            --symvers ksrc/drivers/net/wireless/ralink/rt2x00/Module.symvers \
+            --expected-vermagic "4.19.191-00599-ga938e9a36bef-dirty SMP preempt mod_unload modversions aarch64" \
+            --verify-kos \
+              out_kos/eeprom_93cx6.ko \
+              out_kos/rc80211_minstrel.ko \
+              out_kos/rt2x00lib.ko \
+              out_kos/rt2x00usb.ko \
+              out_kos/rt2800lib.ko \
+              out_kos/rt2800usb.ko
+
+      - name: Package APatch Module Zip
+        run: |
+          mkdir -p dist
+          cp out_kos/*.ko module/modules/
+          cp firmware/rt2870.bin module/system/vendor/firmware/rt2870.bin
+          chmod 0755 module/bin/rt5370-load module/bin/rt5370-unload module/service.sh module/customize.sh
+          chmod 0644 module/modules/*.ko module/system/vendor/firmware/rt2870.bin module/module.prop
+          (cd module && zip -r9 ../dist/Ralink-RT5370-X669C-APatch-v1.0.zip .)
+          cp out_kos/*.ko dist/
+          (cd dist && sha256sum Ralink-RT5370-X669C-APatch-v1.0.zip *.ko > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ralink-rt5370-x669c-v1.0
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0-b${{ github.run_number }}
+          name: "Ralink RT5370 X669C v1.0 (build #${{ github.run_number }})"
+          body: |
+            Out-of-tree Ralink `rt2800usb` (`148f:5370`) + standalone `rc80211_minstrel` (`minstrel_ht`) APatch module for **Infinix HOT 30i (`X669C`, Helio G37 / `4.19.191-00599-ga938e9a36bef-dirty`)**.
+            - Verified against stock `vmlinux` `Module.symvers` (`CONFIG_MODVERSIONS=y`) and Clang `r383902` (`11.0.1`) + `ld.lld`.
+            - Safe manual-first loader (`/data/adb/modules/innovatex_ralink_rt5370/bin/rt5370-load`).
+          files: |
+            dist/Ralink-RT5370-X669C-APatch-v1.0.zip
+            dist/*.ko
+            dist/SHA256SUMS.txt

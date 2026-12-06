@@ -1,0 +1,6 @@
+ksrc/
+out_rc_minstrel/
+out_kos/
+dist/
+*.pyc
+__pycache__/

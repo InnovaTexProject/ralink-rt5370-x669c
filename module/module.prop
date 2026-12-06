@@ -1,0 +1,6 @@
+id=innovatex_ralink_rt5370
+name=InnovaTex Ralink RT5370 USB Wi-Fi (X669C)
+version=v1.0
+versionCode=100
+author=Fariz (@InnovaTex)
+description=Out-of-tree Ralink RT2800USB / RT5370 (148f:5370) + standalone Minstrel-HT kernel modules and rt2870.bin firmware for Infinix HOT 30i (X669C / kernel 4.19.191-00599-ga938e9a36bef-dirty). Safe manual-first loader via bin/rt5370-load.

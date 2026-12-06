@@ -1,0 +1,24 @@
+#!/sbin/sh
+#################
+# Initialization
+#################
+umask 022
+ui_print() { echo "$1"; }
+require_new_magisk() {
+  ui_print "*******************************"
+  ui_print " Please install APatch / Magisk "
+  ui_print "*******************************"
+  exit 1
+}
+OUTFD=$2
+ZIPFILE=$3
+mount /data 2>/dev/null
+[ -f /data/adb/magisk/util_functions.sh ] || [ -f /data/adb/ap/bin/busybox ] || true
+if [ -z "$BOOTMODE" ]; then
+  ui_print "! Install through APatch / Magisk app"
+fi
+mkdir -p "$TMPDIR" 2>/dev/null
+unzip -o "$ZIPFILE" customize.sh -d "$TMPDIR" >/dev/null 2>&1
+if [ -f "$TMPDIR/customize.sh" ]; then
+  . "$TMPDIR/customize.sh"
+fi

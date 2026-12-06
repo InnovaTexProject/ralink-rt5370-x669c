@@ -1,0 +1,7 @@
+#!/system/bin/sh
+for m in rt2800usb rt2800lib rt2x00usb rt2x00lib rc80211_minstrel eeprom_93cx6; do
+  if grep -q "^${m} " /proc/modules 2>/dev/null; then
+    echo "[-] rmmod $m"
+    rmmod "$m"
+  fi
+done

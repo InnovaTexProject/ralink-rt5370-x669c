@@ -1,0 +1,45 @@
+#!/system/bin/sh
+MODDIR="${0%/*}"
+[ -d "$MODDIR/modules" ] || MODDIR="/data/adb/modules/innovatex_ralink_rt5370"
+LOG="$MODDIR/ralink.log"
+
+log() {
+  echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG"
+}
+
+load_one() {
+  ko="$1"
+  name="$(basename "$ko" .ko)"
+  if grep -q "^${name} " /proc/modules 2>/dev/null; then
+    log "[=] $name already loaded"
+    return 0
+  fi
+  log "[+] insmod $ko"
+  insmod "$ko" >>"$LOG" 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log "[-] FAILED insmod $name (rc=$rc)"
+    dmesg | tail -n 20 >>"$LOG" 2>&1
+    return "$rc"
+  fi
+  return 0
+}
+
+: >"$LOG"
+log "=== InnovaTex Ralink RT5370 Loader ==="
+log "Kernel: $(uname -r)"
+
+for m in \
+  "$MODDIR/modules/eeprom_93cx6.ko" \
+  "$MODDIR/modules/rc80211_minstrel.ko" \
+  "$MODDIR/modules/rt2x00lib.ko" \
+  "$MODDIR/modules/rt2x00usb.ko" \
+  "$MODDIR/modules/rt2800lib.ko" \
+  "$MODDIR/modules/rt2800usb.ko"
+do
+  load_one "$m" || exit 1
+done
+
+log "[+] All RT5370 modules loaded successfully."
+lsmod 2>/dev/null | grep -E "rt2|minstrel|eeprom_93cx6" >>"$LOG" 2>&1 || grep -E "rt2|minstrel|eeprom_93cx6" /proc/modules >>"$LOG" 2>&1
+log "[i] Plug OTG RT5370 dongle and inspect: ip link; iw dev; dmesg | tail -n 30"
