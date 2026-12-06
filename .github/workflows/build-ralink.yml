@@ -42,6 +42,7 @@ jobs:
 
       - name: Configure kernel headers matching stock X669C ABI
         run: |
+          : > ksrc/.scmversion
           cp config/x669c_stock.config ksrc/.config
           cat <<'EOF' >> ksrc/.config
           CONFIG_LOCALVERSION="-00599-ga938e9a36bef-dirty"
