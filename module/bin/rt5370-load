@@ -1,5 +1,6 @@
 #!/system/bin/sh
 MODDIR="${0%/*}"
+[ -d "$MODDIR/modules" ] || MODDIR="${MODDIR%/bin}"
 [ -d "$MODDIR/modules" ] || MODDIR="/data/adb/modules/innovatex_ralink_rt5370"
 LOG="$MODDIR/ralink.log"
 
@@ -28,6 +29,12 @@ load_one() {
 : >"$LOG"
 log "=== InnovaTex Ralink RT5370 Loader ==="
 log "Kernel: $(uname -r)"
+
+FW_DIR="$MODDIR/system/vendor/firmware"
+if [ ! -f /vendor/firmware/rt2870.bin ] && [ -f "$FW_DIR/rt2870.bin" ]; then
+  echo -n "$FW_DIR" > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+  log "[i] Firmware fallback path -> $FW_DIR"
+fi
 
 for m in \
   "$MODDIR/modules/eeprom_93cx6.ko" \
