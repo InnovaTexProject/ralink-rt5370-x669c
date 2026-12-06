@@ -153,6 +153,25 @@ static int ensure_root_or_reexec(int argc, char **argv) {
 
 static bool iface_set_flags(const char *ifname, bool up);
 
+static bool rename_iface(char *ifname, size_t sz, const char *newname) {
+    if (geteuid() != 0) return false;
+    if (strcmp(ifname, newname) == 0) return true;
+
+    iface_set_flags(ifname, false);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return false;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
+    snprintf(ifr.ifr_newname, IFNAMSIZ, "%s", newname);
+    bool ok = (ioctl(fd, SIOCSIFNAME, &ifr) == 0);
+    close(fd);
+    if (ok) {
+        snprintf(ifname, sz, "%s", newname);
+    }
+    return ok;
+}
+
 static void ensure_safe_ifname(char *ifname, size_t sz) {
     if (geteuid() != 0) return;
     if (strncmp(ifname, "wlan", 4) != 0 && strncmp(ifname, "p2p", 3) != 0 && strncmp(ifname, "ap", 2) != 0)
@@ -164,18 +183,11 @@ static void ensure_safe_ifname(char *ifname, size_t sz) {
      * causing a kernel panic (LIST_POISON1) when an external USB dongle with an IPv4
      * address is unplugged. Renaming wlan1 -> ra0 bypasses wlan_drv_gen4m completely.
      */
-    iface_set_flags(ifname, false);
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return;
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
-    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
-    snprintf(ifr.ifr_newname, IFNAMSIZ, "ra0");
-    if (ioctl(fd, SIOCSIFNAME, &ifr) == 0) {
-        fprintf(stderr, "[i] Renamed %s -> ra0 (anti-MTK wlan_drv_gen4m panic guard)\n", ifname);
-        snprintf(ifname, sz, "ra0");
+    char oldname[IFNAMSIZ];
+    snprintf(oldname, sizeof(oldname), "%s", ifname);
+    if (rename_iface(ifname, sz, "ra0")) {
+        fprintf(stderr, "[i] Renamed %s -> ra0 (anti-MTK wlan_drv_gen4m panic guard)\n", oldname);
     }
-    close(fd);
 }
 
 /* Auto-detect rt2800usb network interface (and safely rename wlan* -> ra0) */
@@ -815,9 +827,48 @@ static void run_ip_cmd(const char *args) {
     (void)r;
 }
 
-static bool get_route_table_info(const char *ifname, char *gw_out, size_t gw_sz, bool *rule_active) {
+static bool get_android_eth_route(const char *ifname, char *gw_out, size_t gw_sz) {
+    gw_out[0] = '\0';
+    const char *ipbin = get_ip_bin();
+    char cmd[256], line[256];
+    snprintf(cmd, sizeof(cmd), "%s -4 route show table %s 2>/dev/null", ipbin, ifname);
+    FILE *fp = popen(cmd, "r");
+    bool has_default = false;
+    if (fp) {
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "default ", 8) == 0) {
+                char *via = strstr(line, "via ");
+                if (via) {
+                    via += 4;
+                    char *sp = via;
+                    while (*sp && !isspace((unsigned char)*sp)) sp++;
+                    size_t len = (size_t)(sp - via);
+                    if (len > 0 && len < gw_sz) {
+                        memcpy(gw_out, via, len);
+                        gw_out[len] = '\0';
+                    }
+                }
+                has_default = true;
+                break;
+            }
+        }
+        pclose(fp);
+    }
+    return has_default;
+}
+
+static bool get_route_table_info(const char *ifname, char *gw_out, size_t gw_sz, bool *rule_active, bool *is_android_eth) {
     gw_out[0] = '\0';
     *rule_active = false;
+    *is_android_eth = false;
+
+    /* Check Android native EthernetTracker table first (e.g. table eth0) */
+    if (strncmp(ifname, "eth", 3) == 0 && get_android_eth_route(ifname, gw_out, gw_sz)) {
+        *rule_active = true;
+        *is_android_eth = true;
+        return true;
+    }
+
     const char *ipbin = get_ip_bin();
     char cmd[256], line[256];
 
@@ -982,12 +1033,19 @@ static int cmd_status(void) {
 
         char gw[64] = "";
         bool rule_active = false;
-        bool route_ok = get_route_table_info(ifname, gw, sizeof(gw), &rule_active);
+        bool is_android_eth = false;
+        bool route_ok = get_route_table_info(ifname, gw, sizeof(gw), &rule_active, &is_android_eth);
+        const char *route_desc = "inactive";
+        if (is_android_eth)
+            route_desc = "Android Ethernet NATIVE (full Apps + DNS)";
+        else if (route_ok && rule_active)
+            route_desc = "table " RT_ROUTE_TABLE " ACTIVE (prio " RT_RULE_PRIO ")";
+        else if (route_ok)
+            route_desc = "table " RT_ROUTE_TABLE " (no rule)";
         printf("Network  : IP: %s | GW: %s | Route: %s\n",
                ip,
                gw[0] ? gw : "none",
-               (route_ok && rule_active) ? "table " RT_ROUTE_TABLE " ACTIVE (prio " RT_RULE_PRIO ")"
-                                         : (route_ok ? "table " RT_ROUTE_TABLE " (no rule)" : "inactive"));
+               route_desc);
     } else {
         printf("Iface    : none (%d/%d modules loaded)\n", loaded, NUM_MODS);
     }
@@ -1001,8 +1059,14 @@ static int cmd_mode(uint32_t target_type, int ch) {
         return 1;
     }
     unsigned int ifidx = if_nametoindex(ifname);
-    if (target_type == NL80211_IFTYPE_MONITOR)
+    if (target_type == NL80211_IFTYPE_MONITOR) {
         stop_client_daemons();
+        /* Rename eth0 -> ra0 so Android EthernetTracker never interferes with Monitor Mode */
+        if (strncmp(ifname, "eth", 3) == 0 && rename_iface(ifname, sizeof(ifname), "ra0")) {
+            printf("[i] Renamed eth0 -> ra0 for clean Monitor Mode\n");
+            ifidx = if_nametoindex(ifname);
+        }
+    }
 
     iface_set_flags(ifname, false);
     int rc = nl80211_set_iftype(ifidx, target_type);
@@ -1057,6 +1121,20 @@ static int cmd_connect(const char *ssid, const char *psk) {
     if (nl.ok && nl.iftype != NL80211_IFTYPE_STATION) {
         iface_set_flags(ifname, false);
         nl80211_set_iftype(ifidx, NL80211_IFTYPE_STATION);
+    }
+
+    /*
+     * On Android, renaming ra0 -> eth0 causes Android's built-in EthernetTracker (filter: eth\d)
+     * to adopt the Ralink dongle as a FIRST-CLASS Android Ethernet network (native IpClient DHCP,
+     * ConnectivityService VALIDATED, dnsresolver/dnsproxyd) -> Chrome, YouTube, WA, and ALL Android
+     * apps get full internet even in Airplane Mode, while still bypassing MTK wlan_drv_gen4m.ko!
+     */
+    bool android_env = file_exists("/system/bin/ip") && file_exists("/system/bin/ndc");
+    if (android_env && strcmp(ifname, "eth0") != 0 && !file_exists("/sys/class/net/eth0")) {
+        if (rename_iface(ifname, sizeof(ifname), "eth0")) {
+            printf("[i] Renamed interface -> eth0 (Android native EthernetTracker mode)\n");
+            usleep(400000);
+        }
     }
     iface_set_flags(ifname, true);
 
@@ -1121,10 +1199,38 @@ static int cmd_connect(const char *ssid, const char *psk) {
         fprintf(stderr, "[-] Timed out waiting for L2 Wi-Fi association (check password/signal).\n");
         return 1;
     }
-    printf("[+] Associated with \"%s\"! Requesting IP via DHCP...\n", ssid);
+    printf("[+] Associated with \"%s\"! Waiting for IP via DHCP...\n", ssid);
 
-    /* Run DHCP + Android Policy Routing (table 200 prio 100 — avoids netd table 99 legacy_system!) + DNS */
-    if (access("/usr/bin/dhcpcd", X_OK) == 0 || access("/sbin/dhcpcd", X_OK) == 0) {
+    /* If Android EthernetTracker adopted eth0, let Android's native IpClient handle DHCP + DNS + Apps! */
+    bool android_eth_ready = false;
+    if (android_env && strcmp(ifname, "eth0") == 0) {
+        printf("[i] Waiting for Android EthernetTracker (native DHCP + DNS)...\n");
+        for (int i = 0; i < 16; i++) {
+            usleep(500000);
+            char tmp_ip[64] = "";
+            char tmp_gw[64] = "";
+            if (iface_get_ipv4(ifname, tmp_ip, sizeof(tmp_ip)) && get_android_eth_route(ifname, tmp_gw, sizeof(tmp_gw))) {
+                android_eth_ready = true;
+                break;
+            }
+        }
+        if (android_eth_ready) {
+            /* Sync resolv.conf for Termux & chrootarch CLI tools too */
+            int sr = system(
+                "for rc in /data/data/com.termux/files/usr/etc/resolv.conf /data/local/tmp/chrootarch/etc/resolv.conf; do "
+                "  if [ -d \"$(dirname \"$rc\")\" ]; then "
+                "    printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > \"$rc\"; "
+                "    chmod 0644 \"$rc\" 2>/dev/null || true; "
+                "  fi; "
+                "done");
+            (void)sr;
+        } else {
+            printf("[i] Android EthernetTracker did not assign IP in 8s, falling back to manual DHCP + table 200...\n");
+        }
+    }
+
+    /* Fallback DHCP + Android Policy Routing (table 200 prio 100) + DNS */
+    if (!android_eth_ready && (access("/usr/bin/dhcpcd", X_OK) == 0 || access("/sbin/dhcpcd", X_OK) == 0)) {
         const char *dh = access("/usr/bin/dhcpcd", X_OK) == 0 ? "/usr/bin/dhcpcd" : "/sbin/dhcpcd";
         pid_t dp = fork();
         if (dp == 0) {
@@ -1154,7 +1260,7 @@ static int cmd_connect(const char *ssid, const char *psk) {
                  get_ip_bin(), ifname, ifname, ifname, ifname, ifname, ifname);
         int sr = system(sync_cmd);
         (void)sr;
-    } else if (access("/data/adb/ap/bin/busybox", X_OK) == 0) {
+    } else if (!android_eth_ready && access("/data/adb/ap/bin/busybox", X_OK) == 0) {
         char hook[256];
         snprintf(hook, sizeof(hook), "%s/rt5370_udhcpc.sh", tmp_dir);
         int hfd = open(hook, O_WRONLY | O_CREAT | O_TRUNC, 0755);
@@ -1200,17 +1306,19 @@ static int cmd_connect(const char *ssid, const char *psk) {
             _exit(127);
         }
         waitpid(dp, &st, 0);
-    } else {
+    } else if (!android_eth_ready) {
         fprintf(stderr, "[!] Associated, but no dhcpcd/busybox udhcpc found for automatic IP.\n");
     }
 
     char ip[64] = "none", gw[64] = "";
     bool rule_active = false;
+    bool is_android_eth = false;
     iface_get_ipv4(ifname, ip, sizeof(ip));
-    bool route_ok = get_route_table_info(ifname, gw, sizeof(gw), &rule_active);
+    bool route_ok = get_route_table_info(ifname, gw, sizeof(gw), &rule_active, &is_android_eth);
     printf("[+] Connected: %s | IP=%s | GW=%s | Route=%s\n",
            ifname, ip, gw[0] ? gw : "none",
-           (route_ok && rule_active) ? "table " RT_ROUTE_TABLE " ACTIVE" : "FAILED");
+           is_android_eth ? "Android Ethernet NATIVE (full Apps + DNS)"
+                          : ((route_ok && rule_active) ? "table " RT_ROUTE_TABLE " ACTIVE" : "FAILED"));
     return 0;
 }
 
@@ -1283,6 +1391,9 @@ int main(int argc, char **argv) {
             snprintf(fl, sizeof(fl), "addr flush dev %s", ifname);
             run_ip_cmd(fl);
             iface_set_flags(ifname, false);
+            if (strncmp(ifname, "eth", 3) == 0 && rename_iface(ifname, sizeof(ifname), "ra0")) {
+                printf("[i] Restored interface eth0 -> ra0 (Android Ethernet torn down)\n");
+            }
         }
         printf("[+] Disconnected (routing rule prio " RT_RULE_PRIO " & table " RT_ROUTE_TABLE " cleaned).\n");
         return 0;
