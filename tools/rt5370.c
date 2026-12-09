@@ -49,6 +49,9 @@ static const char *MOD_ORDER[] = {
 };
 #define NUM_MODS ((int)(sizeof(MOD_ORDER) / sizeof(MOD_ORDER[0])))
 
+/* Set by connect-wlan1/monitor/managed: never rename wlan* -> ra0/eth0 (NetHunter name preservation) */
+static bool g_keep_wlan1 = false;
+
 static const char *MOD_SEARCH_DIRS[] = {
     "/data/adb/modules/innovatex_ralink_rt5370/modules",
     "/opt/rt5370/modules",
@@ -174,6 +177,7 @@ static bool rename_iface(char *ifname, size_t sz, const char *newname) {
 
 static void ensure_safe_ifname(char *ifname, size_t sz) {
     if (geteuid() != 0) return;
+    if (g_keep_wlan1) return; /* NetHunter mode: preserve wlan1 name as-is */
     if (strncmp(ifname, "wlan", 4) != 0 && strncmp(ifname, "p2p", 3) != 0 && strncmp(ifname, "ap", 2) != 0)
         return;
 
@@ -497,6 +501,89 @@ static int nl80211_set_channel(unsigned int ifindex, int ch) {
     int rc = genl_send_ack(fd, &req);
     close(fd);
     return rc;
+}
+
+static int get_wiphy_index(const char *ifname, uint32_t *out) {
+    char linkpath[256], target[512];
+    snprintf(linkpath, sizeof(linkpath), "/sys/class/net/%s/phy80211", ifname);
+    ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
+    if (n <= 0) return -1;
+    target[n] = '\0';
+    const char *p = strstr(target, "phy");
+    if (!p) return -1;
+    long v = strtol(p + 3, NULL, 10);
+    if (v < 0) return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+
+static int nl80211_new_interface(uint32_t wiphy_idx, const char *name, uint32_t iftype) {
+    int fd = genl_open_sock();
+    if (fd < 0) return -errno;
+    int fid = nl80211_get_family_id(fd);
+    if (fid < 0) { close(fd); return -ENOENT; }
+
+    genl_req_t req;
+    genl_init(&req, (uint16_t)fid, NLM_F_REQUEST | NLM_F_ACK, NL80211_CMD_NEW_INTERFACE, 5);
+    genl_put_u32(&req, NL80211_ATTR_WIPHY, wiphy_idx);
+    genl_put_str(&req, NL80211_ATTR_IFNAME, name);
+    genl_put_u32(&req, NL80211_ATTR_IFTYPE, iftype);
+    int rc = genl_send_ack(fd, &req);
+    close(fd);
+    return rc;
+}
+
+static int nl80211_del_interface(unsigned int ifindex) {
+    int fd = genl_open_sock();
+    if (fd < 0) return -errno;
+    int fid = nl80211_get_family_id(fd);
+    if (fid < 0) { close(fd); return -ENOENT; }
+
+    genl_req_t req;
+    genl_init(&req, (uint16_t)fid, NLM_F_REQUEST | NLM_F_ACK, NL80211_CMD_DEL_INTERFACE, 6);
+    genl_put_u32(&req, NL80211_ATTR_IFINDEX, ifindex);
+    int rc = genl_send_ack(fd, &req);
+    close(fd);
+    return rc;
+}
+
+/*
+ * Delete the current rt2800usb vif and create a fresh one with the target name.
+ * Renaming an existing vif does NOT fire interfaceAdded on this ROM/kernel combo,
+ * so EthernetTracker never adopts a renamed eth0 (proven live 2026-12-09);
+ * a freshly created vif named eth0 IS adopted. Caller must stop wpa_supplicant first.
+ */
+static bool recreate_vif(char *ifname, size_t sz, const char *target, uint32_t iftype) {
+    if (geteuid() != 0) return false;
+    if (strcmp(ifname, target) == 0) return true;
+    uint32_t wiphy;
+    if (get_wiphy_index(ifname, &wiphy) < 0) return false;
+    unsigned int ifidx = if_nametoindex(ifname);
+    if (!ifidx) return false;
+    iface_set_flags(ifname, false);
+    if (nl80211_del_interface(ifidx) < 0) return false;
+    usleep(300000);
+    if (nl80211_new_interface(wiphy, target, iftype) < 0) return false;
+    snprintf(ifname, sz, "%s", target);
+    return true;
+}
+
+static const char *find_make_bin(const char *const *paths, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (access(paths[i], X_OK) == 0) return paths[i];
+    return NULL;
+}
+
+/* Best-effort: disable wifi powersave on the dongle vif (latency/range stability, esp. VPN) */
+static void try_powersave_off(const char *ifname) {
+    static const char *iw_paths[] = {"/data/data/com.termux/files/usr/bin/iw", "/usr/bin/iw", "/usr/sbin/iw"};
+    const char *iw = find_make_bin(iw_paths, sizeof(iw_paths) / sizeof(iw_paths[0]));
+    if (!iw) return;
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd),
+             "LD_LIBRARY_PATH=/data/data/com.termux/files/usr/lib %s dev %s set power_save off >/dev/null 2>&1",
+             iw, ifname);
+    (void)system(cmd);
 }
 
 /* ---------- Scan dump via raw nl80211 ---------- */
@@ -1053,20 +1140,19 @@ static int cmd_status(void) {
 }
 
 static int cmd_mode(uint32_t target_type, int ch) {
+    g_keep_wlan1 = true; /* monitor/managed preserve wlan1 name for NetHunter */
     char ifname[IFNAMSIZ];
     if (!find_rt_iface(ifname, sizeof(ifname))) {
         fprintf(stderr, "[-] No rt2800usb interface found. Run 'rt5370 load' and plug OTG.\n");
         return 1;
     }
-    unsigned int ifidx = if_nametoindex(ifname);
-    if (target_type == NL80211_IFTYPE_MONITOR) {
-        stop_client_daemons();
-        /* Rename eth0 -> ra0 so Android EthernetTracker never interferes with Monitor Mode */
-        if (strncmp(ifname, "eth", 3) == 0 && rename_iface(ifname, sizeof(ifname), "ra0")) {
-            printf("[i] Renamed eth0 -> ra0 for clean Monitor Mode\n");
-            ifidx = if_nametoindex(ifname);
+    stop_client_daemons();
+    if (strcmp(ifname, "wlan1") != 0) {
+        if (recreate_vif(ifname, sizeof(ifname), "wlan1", NL80211_IFTYPE_STATION)) {
+            printf("[i] Fresh wlan1 vif created (NetHunter name preserved)\n");
         }
     }
+    unsigned int ifidx = if_nametoindex(ifname);
 
     iface_set_flags(ifname, false);
     int rc = nl80211_set_iftype(ifidx, target_type);
@@ -1109,7 +1195,8 @@ static int cmd_ch(int ch) {
     return 0;
 }
 
-static int cmd_connect(const char *ssid, const char *psk) {
+static int cmd_connect_mode(const char *ssid, const char *psk, bool keep_wlan1) {
+    g_keep_wlan1 = keep_wlan1;
     char ifname[IFNAMSIZ];
     if (!find_rt_iface(ifname, sizeof(ifname))) {
         fprintf(stderr, "[-] No rt2800usb interface found. Run 'rt5370 load' and plug OTG.\n");
@@ -1124,17 +1211,32 @@ static int cmd_connect(const char *ssid, const char *psk) {
     }
 
     /*
-     * On Android, renaming ra0 -> eth0 causes Android's built-in EthernetTracker (filter: eth\d)
-     * to adopt the Ralink dongle as a FIRST-CLASS Android Ethernet network (native IpClient DHCP,
-     * ConnectivityService VALIDATED, dnsresolver/dnsproxyd) -> Chrome, YouTube, WA, and ALL Android
-     * apps get full internet even in Airplane Mode, while still bypassing MTK wlan_drv_gen4m.ko!
+     * Apps mode (eth0): EthernetTracker only adopts a vif CREATED with an eth\d name;
+     * renaming wlan1/ra0 -> eth0 never fires interfaceAdded on this ROM/kernel combo
+     * (proven live 2026-12-09), so delete + recreate the vif as eth0 instead.
+     * NetHunter mode (keep_wlan1): preserve the wlan1 name; manual DHCP + table 200
+     * gives shell/chroot internet, Android apps stay on the internal wlan0.
      */
     bool android_env = file_exists("/system/bin/ip") && file_exists("/system/bin/ndc");
-    if (android_env && strcmp(ifname, "eth0") != 0 && !file_exists("/sys/class/net/eth0")) {
-        if (rename_iface(ifname, sizeof(ifname), "eth0")) {
-            printf("[i] Renamed interface -> eth0 (Android native EthernetTracker mode)\n");
+    if (!keep_wlan1 && android_env) {
+        if (strcmp(ifname, "eth0") != 0) {
+            if (recreate_vif(ifname, sizeof(ifname), "eth0", NL80211_IFTYPE_STATION)) {
+                printf("[i] Fresh eth0 vif created (Android EthernetTracker mode)\n");
+            } else if (rename_iface(ifname, sizeof(ifname), "eth0")) {
+                printf("[i] Renamed interface -> eth0 (fallback)\n");
+            }
             usleep(400000);
         }
+    } else if (keep_wlan1) {
+        if (strcmp(ifname, "wlan1") != 0) {
+            if (recreate_vif(ifname, sizeof(ifname), "wlan1", NL80211_IFTYPE_STATION)) {
+                printf("[i] Fresh wlan1 vif created (NetHunter mode)\n");
+            } else if (rename_iface(ifname, sizeof(ifname), "wlan1")) {
+                printf("[i] Renamed interface -> wlan1 (fallback)\n");
+            }
+        }
+        fprintf(stderr, "[!] keep-wlan1: gen4m inetaddr_notifier panic risk is UNPATCHED in the donor kernel - "
+                        "run 'rt5370 disconnect' (addr flush) before unplugging the dongle.\n");
     }
     iface_set_flags(ifname, true);
 
@@ -1200,6 +1302,7 @@ static int cmd_connect(const char *ssid, const char *psk) {
         return 1;
     }
     printf("[+] Associated with \"%s\"! Waiting for IP via DHCP...\n", ssid);
+    try_powersave_off(ifname);
 
     /* If Android EthernetTracker adopted eth0, let Android's native IpClient handle DHCP + DNS + Apps! */
     bool android_eth_ready = false;
@@ -1230,8 +1333,15 @@ static int cmd_connect(const char *ssid, const char *psk) {
     }
 
     /* Fallback DHCP + Android Policy Routing (table 200 prio 100) + DNS */
-    if (!android_eth_ready && (access("/usr/bin/dhcpcd", X_OK) == 0 || access("/sbin/dhcpcd", X_OK) == 0)) {
-        const char *dh = access("/usr/bin/dhcpcd", X_OK) == 0 ? "/usr/bin/dhcpcd" : "/sbin/dhcpcd";
+    const char *dhcpcd_paths[] = {"/usr/bin/dhcpcd", "/sbin/dhcpcd", "/data/data/com.termux/files/usr/bin/dhcpcd"};
+    const char *dh = NULL;
+    for (size_t i = 0; i < sizeof(dhcpcd_paths) / sizeof(dhcpcd_paths[0]); i++)
+        if (access(dhcpcd_paths[i], X_OK) == 0) { dh = dhcpcd_paths[i]; break; }
+    const char *busybox_paths[] = {"/data/adb/ap/bin/busybox", "/data/adb/ksu/bin/busybox", "/data/adb/magisk/busybox"};
+    const char *busybox_path = NULL;
+    for (size_t i = 0; i < sizeof(busybox_paths) / sizeof(busybox_paths[0]); i++)
+        if (access(busybox_paths[i], X_OK) == 0) { busybox_path = busybox_paths[i]; break; }
+    if (!android_eth_ready && dh) {
         pid_t dp = fork();
         if (dp == 0) {
             execl(dh, "dhcpcd", "-1", "-4", ifname, (char *)NULL);
@@ -1260,7 +1370,7 @@ static int cmd_connect(const char *ssid, const char *psk) {
                  get_ip_bin(), ifname, ifname, ifname, ifname, ifname, ifname);
         int sr = system(sync_cmd);
         (void)sr;
-    } else if (!android_eth_ready && access("/data/adb/ap/bin/busybox", X_OK) == 0) {
+    } else if (!android_eth_ready && busybox_path) {
         char hook[256];
         snprintf(hook, sizeof(hook), "%s/rt5370_udhcpc.sh", tmp_dir);
         int hfd = open(hook, O_WRONLY | O_CREAT | O_TRUNC, 0755);
@@ -1302,7 +1412,7 @@ static int cmd_connect(const char *ssid, const char *psk) {
         }
         pid_t dp = fork();
         if (dp == 0) {
-            execl("/data/adb/ap/bin/busybox", "busybox", "udhcpc", "-n", "-q", "-t", "5", "-i", ifname, "-s", hook, (char *)NULL);
+            execl(busybox_path, "busybox", "udhcpc", "-n", "-q", "-t", "5", "-i", ifname, "-s", hook, (char *)NULL);
             _exit(127);
         }
         waitpid(dp, &st, 0);
@@ -1322,6 +1432,189 @@ static int cmd_connect(const char *ssid, const char *psk) {
     return 0;
 }
 
+static int cmd_hotspot(const char *ssid, const char *psk) {
+    g_keep_wlan1 = true;
+    char upname[IFNAMSIZ];
+    if (!find_rt_iface(upname, sizeof(upname))) {
+        fprintf(stderr, "[-] No rt2800usb interface found. Plug OTG dongle first.\n");
+        return 1;
+    }
+    uint32_t wiphy;
+    if (get_wiphy_index(upname, &wiphy) < 0) {
+        fprintf(stderr, "[-] Cannot determine wiphy for %s\n", upname);
+        return 1;
+    }
+    unsigned int upidx = if_nametoindex(upname);
+    iface_nl_info_t nl = nl80211_get_iface_info(upidx);
+    int channel = nl.freq ? freq_to_chan(nl.freq) : 6;
+    if (channel < 1 || channel > 14) channel = 6;
+
+    const char *apname = "wlan2";
+    char uplink[IFNAMSIZ];
+    snprintf(uplink, sizeof(uplink), "%s", upname);
+    int rc = nl80211_new_interface(wiphy, apname, NL80211_IFTYPE_AP);
+    if (rc < 0) {
+        printf("[i] Concurrent STA+AP rejected (%s): switching dongle to pure AP (uplink via default route)\n", strerror(-rc));
+        stop_client_daemons();
+        iface_set_flags(upname, false);
+        if (nl80211_del_interface(upidx) < 0) {
+            fprintf(stderr, "[-] Failed to delete station vif %s\n", upname);
+            return 1;
+        }
+        usleep(300000);
+        rc = nl80211_new_interface(wiphy, apname, NL80211_IFTYPE_AP);
+        if (rc < 0) {
+            fprintf(stderr, "[-] AP vif creation failed: %s (driver/firmware AP unsupported?)\n", strerror(-rc));
+            return 1;
+        }
+        uplink[0] = '\0';
+        FILE *pf = popen("ip route show default 2>/dev/null", "r");
+        if (pf) {
+            char line[256];
+            if (fgets(line, sizeof(line), pf)) {
+                char *d = strstr(line, "dev ");
+                if (d) sscanf(d + 4, "%15[^ \n]", uplink);
+            }
+            pclose(pf);
+        }
+        if (!uplink[0]) snprintf(uplink, sizeof(uplink), "wlan0");
+    }
+    iface_set_flags(apname, true);
+
+    const char *tmp_dir = file_exists("/data/local/tmp") ? "/data/local/tmp" : "/tmp";
+    char conf[256], pidf[256], dpidf[256];
+    snprintf(conf, sizeof(conf), "%s/rt5370_hostapd.conf", tmp_dir);
+    snprintf(pidf, sizeof(pidf), "%s/rt5370_hostapd.pid", tmp_dir);
+    snprintf(dpidf, sizeof(dpidf), "%s/rt5370_dnsmasq.pid", tmp_dir);
+
+    int cfd = open(conf, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (cfd < 0) { perror("hostapd.conf"); goto fail_ap; }
+    FILE *cf = fdopen(cfd, "w");
+    fprintf(cf, "interface=%s\n", apname);
+    fprintf(cf, "driver=nl80211\nssid=%s\ncountry_code=ID\nhw_mode=g\nchannel=%d\n", ssid, channel);
+    fprintf(cf, "ieee80211n=1\nwmm_enabled=1\nauth_algs=1\nignore_broadcast_ssid=0\n");
+    if (psk && strlen(psk) >= 8)
+        fprintf(cf, "wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase=%s\n", psk);
+    else
+        fprintf(cf, "wpa=0\n");
+    fclose(cf);
+
+    {
+        static const char *hp_paths[] = {"/usr/sbin/hostapd", "/usr/bin/hostapd",
+            "/data/data/com.termux/files/usr/bin/hostapd", "/data/data/com.termux/files/usr/sbin/hostapd",
+            "/data/local/tmp/chrootarch/usr/sbin/hostapd"};
+        const char *hostapd = find_make_bin(hp_paths, sizeof(hp_paths) / sizeof(hp_paths[0]));
+        if (!hostapd) {
+            fprintf(stderr, "[-] hostapd not found. Install it: Termux `pkg install hostapd dnsmasq` or chroot `pacman -S hostapd dnsmasq`\n");
+            goto fail_ap;
+        }
+        pid_t hp = fork();
+        if (hp == 0) {
+            setenv("LD_LIBRARY_PATH", "/data/data/com.termux/files/usr/lib", 1);
+            execl(hostapd, "hostapd", "-B", "-P", pidf, conf, (char *)NULL);
+            _exit(127);
+        }
+        int st = 0;
+        waitpid(hp, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            fprintf(stderr, "[-] hostapd failed to start (exit=%d)\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+            goto fail_ap;
+        }
+    }
+    usleep(500000);
+    { char ac[128]; snprintf(ac, sizeof(ac), "addr add 192.168.50.1/24 dev %s", apname); run_ip_cmd(ac); }
+    {
+        static const char *dm_paths[] = {"/usr/sbin/dnsmasq", "/usr/bin/dnsmasq",
+            "/data/data/com.termux/files/usr/bin/dnsmasq", "/data/local/tmp/chrootarch/usr/sbin/dnsmasq",
+            "/data/local/tmp/chrootarch/usr/bin/dnsmasq"};
+        const char *dnsmasq = find_make_bin(dm_paths, sizeof(dm_paths) / sizeof(dm_paths[0]));
+        if (dnsmasq) {
+            char darg[512];
+            snprintf(darg, sizeof(darg), "--pid-file=%s", dpidf);
+            pid_t dp = fork();
+            if (dp == 0) {
+                setenv("LD_LIBRARY_PATH", "/data/data/com.termux/files/usr/lib", 1);
+                execl(dnsmasq, "dnsmasq", "--interface=wlan2", "--bind-interfaces",
+                      "--dhcp-range=192.168.50.10,192.168.50.50,255.255.255.0,24h", darg, (char *)NULL);
+                _exit(127);
+            }
+            int st = 0;
+            waitpid(dp, &st, 0);
+        } else {
+            fprintf(stderr, "[!] dnsmasq not found: clients will not get DHCP IP. Install: Termux `pkg install dnsmasq` / chroot `pacman -S dnsmasq`\n");
+        }
+    }
+    (void)write_str_file("/proc/sys/net/ipv4/ip_forward", "1\n");
+    {
+        static const char *ipt_paths[] = {"/system/bin/iptables", "/usr/sbin/iptables", "/usr/bin/iptables"};
+        const char *ipt = find_make_bin(ipt_paths, sizeof(ipt_paths) / sizeof(ipt_paths[0]));
+        char iprefix[256] = "";
+        if (ipt) snprintf(iprefix, sizeof(iprefix), "%s", ipt);
+        else {
+            static const char *bb_paths[] = {"/data/adb/ap/bin/busybox", "/data/adb/ksu/bin/busybox", "/data/adb/magisk/busybox"};
+            const char *bb = find_make_bin(bb_paths, sizeof(bb_paths) / sizeof(bb_paths[0]));
+            if (bb) snprintf(iprefix, sizeof(iprefix), "%s iptables", bb);
+        }
+        if (iprefix[0]) {
+            char cmd[512];
+            snprintf(cmd, sizeof(cmd), "%s -t nat -A POSTROUTING -o %s -j MASQUERADE >/dev/null 2>&1", iprefix, uplink);
+            (void)system(cmd);
+            snprintf(cmd, sizeof(cmd), "%s -A FORWARD -i %s -o %s -j ACCEPT >/dev/null 2>&1", iprefix, apname, uplink);
+            (void)system(cmd);
+            snprintf(cmd, sizeof(cmd), "%s -A FORWARD -o %s -m state --state RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1", iprefix, apname);
+            (void)system(cmd);
+        } else {
+            fprintf(stderr, "[!] iptables not found: NAT skipped (clients may not reach internet)\n");
+        }
+    }
+    printf("[+] Hotspot up: SSID=\"%s\" ch=%d AP=%s GW=192.168.50.1 uplink=%s\n", ssid, channel, apname, uplink);
+    return 0;
+
+fail_ap:
+    { unsigned int ai = if_nametoindex(apname); if (ai) nl80211_del_interface(ai); }
+    return 1;
+}
+
+static int cmd_hotspot_stop(void) {
+    const char *tmp_dir = file_exists("/data/local/tmp") ? "/data/local/tmp" : "/tmp";
+    char pidf[256], dpidf[256];
+    snprintf(pidf, sizeof(pidf), "%s/rt5370_hostapd.pid", tmp_dir);
+    snprintf(dpidf, sizeof(dpidf), "%s/rt5370_dnsmasq.pid", tmp_dir);
+    const char *pids[2] = {pidf, dpidf};
+    for (int i = 0; i < 2; i++) {
+        char buf[64];
+        if (read_line_file(pids[i], buf, sizeof(buf))) {
+            int pid = atoi(buf);
+            if (pid > 0) kill(pid, SIGTERM);
+        }
+    }
+    static const char *ipt_paths[] = {"/system/bin/iptables", "/usr/sbin/iptables", "/usr/bin/iptables"};
+    const char *ipt = find_make_bin(ipt_paths, sizeof(ipt_paths) / sizeof(ipt_paths[0]));
+    char iprefix[256] = "";
+    if (ipt) snprintf(iprefix, sizeof(iprefix), "%s", ipt);
+    else {
+        static const char *bb_paths[] = {"/data/adb/ap/bin/busybox", "/data/adb/ksu/bin/busybox", "/data/adb/magisk/busybox"};
+        const char *bb = find_make_bin(bb_paths, sizeof(bb_paths) / sizeof(bb_paths[0]));
+        if (bb) snprintf(iprefix, sizeof(iprefix), "%s iptables", bb);
+    }
+    if (iprefix[0]) {
+        const char *ups[] = {"wlan0", "eth0", "wlan1", "ccmni1"};
+        char cmd[512];
+        for (size_t u = 0; u < sizeof(ups) / sizeof(ups[0]); u++) {
+            snprintf(cmd, sizeof(cmd), "%s -t nat -D POSTROUTING -o %s -j MASQUERADE >/dev/null 2>&1", iprefix, ups[u]);
+            (void)system(cmd);
+            snprintf(cmd, sizeof(cmd), "%s -D FORWARD -i wlan2 -o %s -j ACCEPT >/dev/null 2>&1", iprefix, ups[u]);
+            (void)system(cmd);
+        }
+        snprintf(cmd, sizeof(cmd), "%s -D FORWARD -o wlan2 -m state --state RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1", iprefix);
+        (void)system(cmd);
+    }
+    unsigned int ai = if_nametoindex("wlan2");
+    if (ai) nl80211_del_interface(ai);
+    printf("[+] Hotspot stopped (daemons killed, NAT flushed, AP vif deleted)\n");
+    return 0;
+}
+
 static void usage(void) {
     printf(
         "InnovaTex Ralink RT5370 Controller (rt5370) — Pure C / nl80211\n"
@@ -1331,11 +1624,14 @@ static void usage(void) {
         "  rt5370 unload                  Stop daemons & unload all 6 modules cleanly\n"
         "  rt5370 up | down               Bring ra0 interface UP / DOWN\n"
         "  rt5370 scan                    Scan 2.4 GHz Wi-Fi SSIDs (pure nl80211)\n"
-        "  rt5370 monitor [ch]            Switch ra0 to Monitor Mode (optional ch 1-14)\n"
-        "  rt5370 managed                 Switch ra0 back to Managed (Station) mode\n"
+        "  rt5370 monitor [ch]            Switch wlan1 to Monitor Mode (optional ch 1-14)\n"
+        "  rt5370 managed                 Switch wlan1 back to Managed (Station) mode\n"
         "  rt5370 ch <1-14>               Set channel in Monitor Mode\n"
-        "  rt5370 connect <SSID> [PASS]   Connect ra0 to Wi-Fi AP + DHCP + table 200 route\n"
-        "  rt5370 disconnect              Disconnect ra0 & clean routing table 200\n"
+        "  rt5370 connect <SSID> [PASS]   Fresh eth0 vif: Android apps internet (EthernetTracker)\n"
+        "  rt5370 connect-wlan1 <SSID> [PASS] Keep wlan1 name (NetHunter) + DHCP/table 200 for shell/chroot\n"
+        "  rt5370 disconnect              Disconnect & clean routing table 200 (name preserved)\n"
+        "  rt5370 hotspot <SSID> [PASS]   Start AP hotspot on dongle (hostapd+dnsmasq, NAT via uplink)\n"
+        "  rt5370 hotspot-stop            Stop hotspot, flush NAT, delete AP vif\n"
     );
 }
 
@@ -1346,6 +1642,10 @@ int main(int argc, char **argv) {
     }
 
     const char *cmd = argv[1];
+    /* Read-only / name-preserving commands must not rename wlan1 -> ra0 as a side effect */
+    if (strcmp(cmd, "status") == 0 || strcmp(cmd, "up") == 0 || strcmp(cmd, "down") == 0 ||
+        strcmp(cmd, "ch") == 0 || strcmp(cmd, "disconnect") == 0)
+        g_keep_wlan1 = true;
     if (strcmp(cmd, "status") == 0) {
         if (geteuid() != 0)
             (void)ensure_root_or_reexec(argc, argv); /* Re-exec as root if su exists for nl80211/routes */
@@ -1381,7 +1681,18 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "connect") == 0) {
         if (argc < 3) { fprintf(stderr, "Usage: rt5370 connect <SSID> [PASSWORD]\n"); return 1; }
-        return cmd_connect(argv[2], argc >= 4 ? argv[3] : NULL);
+        return cmd_connect_mode(argv[2], argc >= 4 ? argv[3] : NULL, false);
+    }
+    if (strcmp(cmd, "connect-wlan1") == 0) {
+        if (argc < 3) { fprintf(stderr, "Usage: rt5370 connect-wlan1 <SSID> [PASSWORD]\n"); return 1; }
+        return cmd_connect_mode(argv[2], argc >= 4 ? argv[3] : NULL, true);
+    }
+    if (strcmp(cmd, "hotspot") == 0) {
+        if (argc < 3) { fprintf(stderr, "Usage: rt5370 hotspot <SSID> [PASSWORD]\n"); return 1; }
+        return cmd_hotspot(argv[2], argc >= 4 ? argv[3] : NULL);
+    }
+    if (strcmp(cmd, "hotspot-stop") == 0) {
+        return cmd_hotspot_stop();
     }
     if (strcmp(cmd, "disconnect") == 0) {
         stop_client_daemons();
@@ -1391,9 +1702,7 @@ int main(int argc, char **argv) {
             snprintf(fl, sizeof(fl), "addr flush dev %s", ifname);
             run_ip_cmd(fl);
             iface_set_flags(ifname, false);
-            if (strncmp(ifname, "eth", 3) == 0 && rename_iface(ifname, sizeof(ifname), "ra0")) {
-                printf("[i] Restored interface eth0 -> ra0 (Android Ethernet torn down)\n");
-            }
+            /* Name preserved (wlan1/eth0): no rename back to ra0 */
         }
         printf("[+] Disconnected (routing rule prio " RT_RULE_PRIO " & table " RT_ROUTE_TABLE " cleaned).\n");
         return 0;
