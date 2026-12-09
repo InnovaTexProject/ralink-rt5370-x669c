@@ -1432,7 +1432,7 @@ static int cmd_connect_mode(const char *ssid, const char *psk, bool keep_wlan1) 
     return 0;
 }
 
-static int cmd_hotspot(const char *ssid, const char *psk) {
+static int cmd_hotspot(const char *ssid, const char *psk, const char *uplink_arg) {
     g_keep_wlan1 = true;
     char upname[IFNAMSIZ];
     if (!find_rt_iface(upname, sizeof(upname))) {
@@ -1478,6 +1478,34 @@ static int cmd_hotspot(const char *ssid, const char *psk) {
             pclose(pf);
         }
         if (!uplink[0]) snprintf(uplink, sizeof(uplink), "wlan0");
+    }
+    /* Optional uplink override: wlan0 (internal), cellular (ccmni*), eth0/wlan1 (dongle STA), or explicit dev */
+    if (uplink_arg && uplink_arg[0]) {
+        if (strcmp(uplink_arg, "cellular") == 0) {
+            char cand[IFNAMSIZ] = "";
+            for (int i = 0; i < 16 && !cand[0]; i++) {
+                char n[32], p[256], tmpip[64] = "";
+                snprintf(n, sizeof(n), "ccmni%d", i);
+                snprintf(p, sizeof(p), "/sys/class/net/%s", n);
+                if (file_exists(p) && iface_get_ipv4(n, tmpip, sizeof(tmpip)))
+                    snprintf(cand, sizeof(cand), "%s", n);
+            }
+            if (cand[0]) {
+                snprintf(uplink, sizeof(uplink), "%s", cand);
+                printf("[i] Hotspot uplink -> cellular (%s)\n", uplink);
+            } else {
+                fprintf(stderr, "[!] cellular uplink not found (no ccmni* IPv4); keeping %s\n", uplink);
+            }
+        } else {
+            char p[256];
+            snprintf(p, sizeof(p), "/sys/class/net/%s", uplink_arg);
+            if (file_exists(p)) {
+                snprintf(uplink, sizeof(uplink), "%s", uplink_arg);
+                printf("[i] Hotspot uplink -> %s\n", uplink);
+            } else {
+                fprintf(stderr, "[!] uplink dev %s not found; keeping %s\n", uplink_arg, uplink);
+            }
+        }
     }
     iface_set_flags(apname, true);
 
@@ -1557,11 +1585,11 @@ static int cmd_hotspot(const char *ssid, const char *psk) {
         }
         if (iprefix[0]) {
             char cmd[512];
-            snprintf(cmd, sizeof(cmd), "%s -t nat -A POSTROUTING -o %s -j MASQUERADE >/dev/null 2>&1", iprefix, uplink);
+            snprintf(cmd, sizeof(cmd), "%s -t nat -I POSTROUTING 1 -o %s -j MASQUERADE >/dev/null 2>&1", iprefix, uplink);
             (void)system(cmd);
-            snprintf(cmd, sizeof(cmd), "%s -A FORWARD -i %s -o %s -j ACCEPT >/dev/null 2>&1", iprefix, apname, uplink);
+            snprintf(cmd, sizeof(cmd), "%s -I FORWARD 1 -i %s -o %s -j ACCEPT >/dev/null 2>&1", iprefix, apname, uplink);
             (void)system(cmd);
-            snprintf(cmd, sizeof(cmd), "%s -A FORWARD -o %s -m state --state RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1", iprefix, apname);
+            snprintf(cmd, sizeof(cmd), "%s -I FORWARD 1 -o %s -m state --state RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1", iprefix, apname);
             (void)system(cmd);
         } else {
             fprintf(stderr, "[!] iptables not found: NAT skipped (clients may not reach internet)\n");
@@ -1630,7 +1658,7 @@ static void usage(void) {
         "  rt5370 connect <SSID> [PASS]   Fresh eth0 vif: Android apps internet (EthernetTracker)\n"
         "  rt5370 connect-wlan1 <SSID> [PASS] Keep wlan1 name (NetHunter) + DHCP/table 200 for shell/chroot\n"
         "  rt5370 disconnect              Disconnect & clean routing table 200 (name preserved)\n"
-        "  rt5370 hotspot <SSID> [PASS]   Start AP hotspot on dongle (hostapd+dnsmasq, NAT via uplink)\n"
+        "  rt5370 hotspot <SSID> [PASS|-] [UPLINK] Start AP hotspot (UPLINK: wlan0|cellular|eth0|wlan1|auto)\n"
         "  rt5370 hotspot-stop            Stop hotspot, flush NAT, delete AP vif\n"
     );
 }
@@ -1688,8 +1716,9 @@ int main(int argc, char **argv) {
         return cmd_connect_mode(argv[2], argc >= 4 ? argv[3] : NULL, true);
     }
     if (strcmp(cmd, "hotspot") == 0) {
-        if (argc < 3) { fprintf(stderr, "Usage: rt5370 hotspot <SSID> [PASSWORD]\n"); return 1; }
-        return cmd_hotspot(argv[2], argc >= 4 ? argv[3] : NULL);
+        if (argc < 3) { fprintf(stderr, "Usage: rt5370 hotspot <SSID> [PASSWORD|-] [UPLINK]\n"); return 1; }
+        const char *hs_psk = (argc >= 4 && strcmp(argv[3], "-") != 0) ? argv[3] : NULL;
+        return cmd_hotspot(argv[2], hs_psk, argc >= 5 ? argv[4] : NULL);
     }
     if (strcmp(cmd, "hotspot-stop") == 0) {
         return cmd_hotspot_stop();
